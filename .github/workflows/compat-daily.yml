@@ -17,6 +17,7 @@ on:
       - src/**
       - .github/workflows/compat-daily.yml
       - .github/workflows/close-inactive-issues.yml
+      - .github/workflows/check-ai-disclosure.yml
       - .github/scripts/**
   pull_request:
     paths:
@@ -26,6 +27,7 @@ on:
       - src/**
       - .github/workflows/compat-daily.yml
       - .github/workflows/close-inactive-issues.yml
+      - .github/workflows/check-ai-disclosure.yml
       - .github/scripts/**
 
 permissions:
@@ -61,6 +63,9 @@ jobs:
 
       - name: Test inactive issue policy
         run: node .github/scripts/close-inactive-issues.test.cjs
+
+      - name: Test AI disclosure check
+        run: node .github/scripts/check-ai-disclosure.test.cjs
 
       - name: Run terminal reply regression tests
         run: node src/shared/terminal-reply.test.mjs

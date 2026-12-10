@@ -1,0 +1,30 @@
+name: Check AI disclosure
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-ai-disclosure-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-ai-disclosure:
+    name: Require AI model disclosure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Safe under pull_request_target: checks out only the trusted base branch
+      # scripts and never executes untrusted PR code.
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+      - name: Verify AI disclosure in PR description
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const checkAiDisclosure = require('./.github/scripts/check-ai-disclosure.cjs');
+            await checkAiDisclosure({ context, core });
