@@ -87,7 +87,7 @@ Fix launcher quoting.
   assert.match(result.reason, /Invalid/);
 }
 
-// Yes with empty/comment-only/placeholder model fails
+// Yes with empty/comment-only/placeholder/trivial model fails
 for (const badModel of [
   '<!-- Required if Yes; write N/A if No. -->',
   'N/A',
@@ -95,6 +95,10 @@ for (const badModel of [
   'unknown',
   'TBD',
   '---',
+  'various',
+  'auto',
+  'x',
+  '123',
 ]) {
   const result = validateAiDisclosure(`
 - AI assistance used: Yes
@@ -103,14 +107,14 @@ for (const badModel of [
   assert.equal(result.ok, false, `expected failure for model "${badModel}"`);
 }
 
-// Yes with tool name only fails
-for (const toolOnly of ['Cursor', 'Claude Code', 'Codex', 'GitHub Copilot', 'Cursor + Claude Code']) {
+// Yes with tool or vendor name only fails
+for (const toolOnly of ['Cursor', 'Claude Code', 'Codex', 'GitHub Copilot', 'Cursor + Claude Code', 'OpenAI', 'Anthropic']) {
   const result = validateAiDisclosure(`
 - AI assistance used: Yes
 - Model(s) and version(s): ${toolOnly}
 `);
-  assert.equal(result.ok, false, `expected failure for tool-only "${toolOnly}"`);
-  assert.match(result.reason, /Tool name/);
+  assert.equal(result.ok, false, `expected failure for tool/vendor-only "${toolOnly}"`);
+  assert.match(result.reason, /Tool or vendor name/);
 }
 
 // Disclosure inside fenced code blocks is ignored

@@ -14,13 +14,33 @@ const PLACEHOLDER_VALUES = new Set([
   'unknown',
   'unspecified',
   'unavailable',
+  'yes',
+  'no',
+  'true',
+  'false',
+  'model',
+  'models',
+  'various',
+  'multiple',
+  'other',
+  'default',
+  'auto',
+  'latest',
+  'same',
+  'see above',
+  'not sure',
+  'unsure',
+  'forgot',
   '无',
   '未知',
   '暂无',
+  '不清楚',
+  '忘了',
+  '待定',
 ]);
 
-// Tool / client names alone are explicitly disallowed by CONTRIBUTING.md.
-const TOOL_ONLY_NAMES = new Set([
+// Tool, client, or vendor names alone do not identify a concrete model.
+const NON_MODEL_NAMES = new Set([
   'ai',
   'llm',
   'agent',
@@ -45,6 +65,11 @@ const TOOL_ONLY_NAMES = new Set([
   'roo code',
   'trae',
   'windsurf',
+  'openai',
+  'anthropic',
+  'google',
+  'meta',
+  'xai',
 ]);
 
 const USED_FIELD_RE = /^ai\s+assistance(?:\s+used)?\s*[:：]\s*(.*)$/i;
@@ -68,18 +93,20 @@ function normalizeToken(value) {
   return value.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-function isOnlyToolNames(value) {
+function isOnlyNonModelNames(value) {
   const parts = value
     .split(/[,;/+&|]|\band\b/i)
     .map((part) => normalizeToken(part.replace(/[()[\]]/g, '')))
     .filter(Boolean);
-  return parts.length > 0 && parts.every((part) => TOOL_ONLY_NAMES.has(part));
+  return parts.length > 0 && parts.every((part) => NON_MODEL_NAMES.has(part) || PLACEHOLDER_VALUES.has(part));
 }
 
 function isMissingModelValue(value) {
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (/^[-—–_.?/\\]+$/.test(trimmed)) return true;
+  const compact = trimmed.replace(/[^a-z0-9\u4e00-\u9fff]/gi, '');
+  if (compact.length < 2 || !/[a-z\u4e00-\u9fff]/i.test(compact)) return true;
   return PLACEHOLDER_VALUES.has(normalizeToken(trimmed));
 }
 
@@ -155,10 +182,10 @@ function validateAiDisclosure(body) {
     };
   }
 
-  if (isOnlyToolNames(models)) {
+  if (isOnlyNonModelNames(models)) {
     return {
       ok: false,
-      reason: `Tool name "${models}" cannot replace the model name. List the actual model name(s) and version(s).`,
+      reason: `Tool or vendor name "${models}" cannot replace the model name. List the actual model name(s) and version(s).`,
     };
   }
 

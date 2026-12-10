@@ -1,7 +1,7 @@
 name: Check AI disclosure
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:
@@ -17,10 +17,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Safe under pull_request_target: checks out only the trusted base branch
-      # scripts and never executes untrusted PR code.
+      # Always load the validator from the target base branch so a PR cannot
+      # bypass the disclosure policy by editing the script on its own branch,
+      # while still binding the check run to the PR head SHA for branch rules.
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.base.ref }}
           sparse-checkout: .github/scripts
       - name: Verify AI disclosure in PR description
         uses: actions/github-script@v8
