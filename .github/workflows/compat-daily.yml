@@ -55,6 +55,9 @@ jobs:
       - name: Run AST patch regression tests
         run: node src/shared/ast-patches.test.mjs
 
+      - name: Run AOT binary patch regression tests
+        run: node src/shared/aot-patches.test.mjs
+
       - name: Run patch semantic tests
         run: node src/shared/patch.test.mjs
 

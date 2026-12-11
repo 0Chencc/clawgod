@@ -20,7 +20,7 @@
  *   node extract-natives.mjs <binary-path> <output-dir>
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, chmodSync, constants } from 'node:fs';
 import { join, basename } from 'node:path';
 
 // ─── Format constants ────────────────────────────────────────────────
@@ -29,6 +29,11 @@ const TRAILER             = Buffer.from('\n---- Bun! ----\n');
 const BUN_SECTION_NAME    = '.bun';
 const OFFSET_STRUCT_SIZE  = 32;
 const MODULE_RECORD_SIZE  = 52;
+const BUNAOT_MAGIC        = Buffer.from('BUNAOT01', 'ascii');
+const BUNAOT_MIN_HEADER   = 0xe0;
+const BUNAOT_TOTAL_SIZE_OFF = 0x20;
+const BUNAOT_STRTAB_OFF   = 0xd8;
+const BUNAOT_STRTAB_LEN   = 0xdc;
 
 // loader id → name (also retained for chunk and asset loading semantics)
 const LOADERS = {
@@ -291,6 +296,26 @@ function parseModules(payload, offsets) {
   return out;
 }
 
+function findAotImage(payload) {
+  const searchLimit = Math.min(payload.length, 1024 * 1024);
+  const aotOffset = payload.subarray(0, searchLimit).indexOf(BUNAOT_MAGIC);
+  if (aotOffset === -1 || aotOffset + BUNAOT_MIN_HEADER > payload.length) return null;
+  const aotSize = payload.readUInt32LE(aotOffset + BUNAOT_TOTAL_SIZE_OFF);
+  const strTabOffset = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_OFF);
+  const strTabLength = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_LEN);
+  if (aotSize < BUNAOT_MIN_HEADER || aotOffset + aotSize > payload.length) return null;
+  if (strTabLength === 0 || strTabOffset + strTabLength > aotSize) return null;
+  return { aotOffset, aotSize, strTabOffset, strTabLength };
+}
+
+function copyBinaryCow(src, dst) {
+  try {
+    copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+  } catch {
+    copyFileSync(src, dst);
+  }
+}
+
 // ─── Output dispatch ─────────────────────────────────────────────────
 
 function napiBasename(name) {
@@ -329,6 +354,47 @@ function main() {
   mkdirSync(outputDir, { recursive: true });
 
   const entryMod = modules.find((m) => m.entry);
+  const aotInfo = findAotImage(payload);
+  if (entryMod && entryMod.content.length === 0) {
+    if (!aotInfo) {
+      die(`entry-point module '${entryMod.name}' is empty and no BUNAOT01 image was found`);
+    }
+    const strTab = payload.subarray(
+      aotInfo.aotOffset + aotInfo.strTabOffset,
+      aotInfo.aotOffset + aotInfo.strTabOffset + aotInfo.strTabLength,
+    );
+    const versionMatch = strTab.toString('latin1').match(/(\d+\.\d+\.\d+)\s*\(Claude Code\)/);
+    const version = versionMatch ? versionMatch[1] : 'unknown';
+    const isWin = section.os === 'win32';
+    const sourceBinary = isWin ? 'claude.aot.orig.exe' : 'claude.aot.orig';
+    const targetBinary = isWin ? 'claude.aot.exe' : 'claude.aot';
+    const sourceOut = join(outputDir, sourceBinary);
+    copyBinaryCow(binaryPath, sourceOut);
+    if (!isWin) chmodSync(sourceOut, 0o755);
+
+    const manifest = {
+      mode: 'aot',
+      format: section.format,
+      os: section.os,
+      arch: section.arch,
+      version,
+      binary: targetBinary,
+      sourceBinary,
+      sectionOffset: section.rawOffset,
+      sectionSize: section.rawSize,
+      payloadOffset: section.rawOffset + 8,
+      aotOffset: aotInfo.aotOffset,
+      aotSize: aotInfo.aotSize,
+      strTabOffset: aotInfo.strTabOffset,
+      strTabLength: aotInfo.strTabLength,
+    };
+    writeFileSync(join(outputDir, 'aot-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    console.log(`Mode:    BUNAOT01 (native AOT binary, v${version})`);
+    console.log(`  aot.bin  ${(buf.length / 1024 / 1024).toFixed(1)} MB → ${sourceOut}`);
+    console.log('Extracted: 1 AOT binary + aot-manifest.json');
+    return;
+  }
+
   const entryText = entryMod ? entryMod.content.toString('utf8') : '';
   // v2.1.245+ splits the app into an ESM chunk graph: the entry is a small
   // ~20KB ESM module static-importing sibling chunk modules + a handful of

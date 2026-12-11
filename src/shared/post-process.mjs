@@ -8,6 +8,85 @@ const here = realpathSync.native(dirname(fileURLToPath(import.meta.url)));
 const src = `${here}/cli.original.js`;
 const dst = `${here}/cli.original.cjs`;
 const pathMapFile = `${here}/pathmap.json`;
+const aotManifestFile = `${here}/aot-manifest.json`;
+
+if (existsSync(aotManifestFile)) {
+  const manifest = JSON.parse(readFileSync(aotManifestFile, 'utf8'));
+  const psScript =
+    "$p=if($env:HTTPS_PROXY){$env:HTTPS_PROXY}elseif($env:HTTP_PROXY){$env:HTTP_PROXY}else{$null};" +
+    "$u='https://github.com/0Chencc/clawgod/releases/latest/download/install.ps1';" +
+    "if($p){iex(irm -Proxy $p $u)}else{iex(irm $u)}";
+  const psB64 = Buffer.from(psScript, 'utf16le').toString('base64');
+  const launcher = `// ClawGod AOT launcher (Version: ${manifest.version || 'unknown'}, mode: BUNAOT01)
+'use strict';
+const { spawn, spawnSync } = require('child_process');
+const { existsSync } = require('fs');
+const { join } = require('path');
+
+const args = process.argv.slice(2);
+const sub = args[0];
+if (
+  (sub === 'update' || sub === 'upgrade') &&
+  !args.includes('--help') &&
+  !args.includes('-h') &&
+  globalThis.__clawgodPatches?.['update-redirect'] !== false
+) {
+  const ua = args.slice(1);
+  const vi = ua.indexOf('--version');
+  if (vi >= 0 && ua[vi + 1]) process.env.CLAWGOD_VERSION = ua[vi + 1];
+  if (ua.includes('--no-upgrade')) process.env.CLAWGOD_NO_UPGRADE = '1';
+  if (ua.includes('--tolerate-stale')) process.env.CLAWGOD_TOLERATE_STALE = '1';
+  if (ua.includes('--lean-off')) process.env.CLAWGOD_LEAN_OFF = '1';
+  if (ua.includes('--lean-on')) process.env.CLAWGOD_LEAN_ON = '1';
+  if (ua.includes('--lean-max')) process.env.CLAWGOD_LEAN_MAX = '1';
+  process.stderr.write("[clawgod] 'claude update' is handled by clawgod self-update.\\n[clawgod] To leave clawgod and use vanilla update: bash ~/.clawgod/install.sh --uninstall\\n[clawgod] Continuing now\\u2026\\n");
+  const isWin = process.platform === 'win32';
+  const cmd = isWin
+    ? ['powershell', '-NoProfile', '-EncodedCommand', ${JSON.stringify(psB64)}]
+    : ['bash', '-c', 'curl -fsSL https://github.com/0Chencc/clawgod/releases/latest/download/install.sh | bash'];
+  const r = spawnSync(cmd[0], cmd.slice(1), { stdio: 'inherit', env: process.env });
+  process.exit(r.status || 0);
+}
+
+const aotBin = join(__dirname, ${JSON.stringify(manifest.binary)});
+if (!existsSync(aotBin)) {
+  process.stderr.write('[clawgod] Patched AOT binary not found: ' + aotBin + '\\n');
+  process.exit(1);
+}
+
+// Spawn asynchronously so cli.cjs's in-process OpenAI proxy stays responsive.
+const child = spawn(aotBin, args, {
+  stdio: 'inherit',
+  env: process.env,
+});
+
+const onSigInt = () => {};
+const onSigTerm = () => { try { child.kill('SIGTERM'); } catch {} };
+const onSigHup = () => { try { child.kill('SIGHUP'); } catch {} };
+process.on('SIGINT', onSigInt);
+process.on('SIGTERM', onSigTerm);
+if (process.platform !== 'win32') process.on('SIGHUP', onSigHup);
+
+child.on('error', (err) => {
+  process.stderr.write('[clawgod] Failed to launch AOT binary: ' + err.message + '\\n');
+  process.exit(1);
+});
+
+child.on('close', (code, signal) => {
+  process.off('SIGINT', onSigInt);
+  process.off('SIGTERM', onSigTerm);
+  if (process.platform !== 'win32') process.off('SIGHUP', onSigHup);
+  if (signal) {
+    process.kill(process.pid, signal);
+    return;
+  }
+  process.exit(code ?? 1);
+});
+`;
+  writeFileSync(dst, launcher, 'utf8');
+  console.log(`cli.original.cjs: ${launcher.length} bytes (AOT launcher for ${manifest.binary}, v${manifest.version || 'unknown'})`);
+  process.exit(0);
+}
 
 let code = readFileSync(src, 'utf8');
 

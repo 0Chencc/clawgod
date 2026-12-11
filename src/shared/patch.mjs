@@ -11,6 +11,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const TARGET = join(__dirname, 'cli.original.cjs');
 const BACKUP = TARGET + '.bak';
 const CLEAN_SOURCE = join(__dirname, 'source-backup.json');
+const AOT_MANIFEST = join(__dirname, 'aot-manifest.json');
 
 // ─── Feature registry (toggle units) ─────────────────────
 // A feature is the user-facing unit toggled via ~/.clawgod/patches.json
@@ -835,6 +836,20 @@ if (dumpFeatures) {
     process.exit(1);
   }
 })();
+
+if (existsSync(AOT_MANIFEST)) {
+  const { runAotPatcher } = await import('./aot-patches.mjs');
+  runAotPatcher({
+    dir: __dirname,
+    manifestPath: AOT_MANIFEST,
+    cleanSourcePath: CLEAN_SOURCE,
+    dryRun,
+    verify,
+    revert,
+    captureCleanSource,
+    tolerateStale,
+  });
+}
 
 // The patcher itself is unconditionally stateless w.r.t. feature config:
 // every patch always bakes in. Whether a toggleable patch's effect is ON

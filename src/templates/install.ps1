@@ -76,7 +76,7 @@ if ($Uninstall) {
         Write-OK "Removed clawgod alias"
     }
 
-    foreach ($f in @("cli.js","cli.cjs","cli.original.js","cli.original.cjs","cli.original.js.bak","cli.original.cjs.bak","source-backup.json","patch.js","patch.mjs","ast-patches.mjs","acorn.mjs","acorn.LICENSE","extract-natives.mjs","post-process.mjs","repatch.mjs","startup-check.cjs","startup-check.log","openai-proxy.cjs","feature-gates.cjs","runtime-helpers.cjs","bun-ant-shim.cjs","clawgod-import.exe","claude.staged.exe",".source-version","node_modules","bun-runtime","vendor","bunfs","pathmap.json")) {
+    foreach ($f in @("cli.js","cli.cjs","cli.original.js","cli.original.cjs","cli.original.js.bak","cli.original.cjs.bak","source-backup.json","aot-manifest.json","claude.aot.exe","claude.aot.orig.exe","patch.js","patch.mjs","ast-patches.mjs","aot-patches.mjs","acorn.mjs","acorn.LICENSE","extract-natives.mjs","post-process.mjs","repatch.mjs","startup-check.cjs","startup-check.log","openai-proxy.cjs","feature-gates.cjs","runtime-helpers.cjs","bun-ant-shim.cjs","clawgod-import.exe","claude.staged.exe",".source-version","node_modules","bun-runtime","vendor","bunfs","pathmap.json")) {
         $p = Join-Path $ClawDir $f
         if (Test-Path $p) { Remove-Item -Recurse -Force $p }
     }
@@ -238,12 +238,14 @@ if ($NoUpgrade) {
         exit 1
     }
     $pathMapFile = Join-Path $ClawDir 'pathmap.json'
+    $aotManifestFile = Join-Path $ClawDir 'aot-manifest.json'
+    $hasAotClean = (-not (Test-Path $aotManifestFile)) -or (Test-Path (Join-Path $ClawDir 'claude.aot.orig.exe'))
     $hasLoaderMetadata = -not (Test-Path $pathMapFile)
     if (-not $hasLoaderMetadata) {
         $entries = (Get-Content $pathMapFile -Raw | ConvertFrom-Json).PSObject.Properties.Value
         $hasLoaderMetadata = @($entries | Where-Object { -not $_.loader }).Count -eq 0
     }
-    if ((Test-Path (Join-Path $ClawDir 'source-backup.json')) -and $hasLoaderMetadata) {
+    if ((Test-Path (Join-Path $ClawDir 'source-backup.json')) -and $hasLoaderMetadata -and $hasAotClean) {
         Write-OK "Using complete clean-source backup (-NoUpgrade)"
     } else {
         # Old backups lack clean chunks or asset loader metadata. Recover the exact
@@ -389,9 +391,9 @@ if (-not $NativeBin) {
 $RollbackDir = $null
 $script:RollbackPending = $false
 $RollbackFiles = @("cli.original.cjs","cli.original.cjs.bak","cli.original.js",".source-version",
-    "source-backup.json","bunfs","vendor","pathmap.json","extract-natives.mjs","post-process.mjs",
+    "source-backup.json","aot-manifest.json","claude.aot.exe","claude.aot.orig.exe","bunfs","vendor","pathmap.json","extract-natives.mjs","post-process.mjs",
     "repatch.mjs","openai-proxy.cjs","feature-gates.cjs","cli.cjs",".clawgod-version",
-    "startup-check.cjs","runtime-helpers.cjs","bun-ant-shim.cjs","patch.mjs","ast-patches.mjs","acorn.mjs","acorn.LICENSE")
+    "startup-check.cjs","runtime-helpers.cjs","bun-ant-shim.cjs","patch.mjs","ast-patches.mjs","aot-patches.mjs","acorn.mjs","acorn.LICENSE")
 $origCjs = Join-Path $ClawDir "cli.original.cjs"
 $sourceVerFile = Join-Path $ClawDir ".source-version"
 if ((Test-Path $origCjs) -and (Test-Path $sourceVerFile)) {
@@ -449,11 +451,15 @@ if (Test-Path $PathMap) { Remove-Item -Force $PathMap }
 
 $dstCli = Join-Path $ClawDir "cli.original.js"
 if (Test-Path $dstCli) { Remove-Item -Force $dstCli }
+$aotManifestPath = Join-Path $ClawDir "aot-manifest.json"
+foreach ($aotArtifact in @($aotManifestPath, (Join-Path $ClawDir "claude.aot.exe"), (Join-Path $ClawDir "claude.aot.orig.exe"))) {
+    if (Test-Path $aotArtifact) { Remove-Item -Force $aotArtifact }
+}
 
 Write-Dim "Extracting cli.js + napi modules from $NativeBinLabel ..."
 & node $extractorPath $NativeBin $ClawDir 2>&1 | ForEach-Object { Write-Host "  $_" }
-if (($LASTEXITCODE -ne 0) -or -not (Test-Path $dstCli)) {
-    Write-Err "Failed to extract cli.js from native binary"
+if (($LASTEXITCODE -ne 0) -or (-not (Test-Path $dstCli) -and -not (Test-Path $aotManifestPath))) {
+    Write-Err "Failed to extract cli.js or AOT binary from native binary"
     Restore-Install
     exit 1
 }
@@ -567,6 +573,10 @@ Write-OK "Bun.ant runtime shim created (bun-ant-shim.cjs)"
 {{CLAWGOD:ast-patches.mjs}}
 '@ | Set-Content (Join-Path $ClawDir "ast-patches.mjs") -Encoding UTF8
 
+@'
+{{CLAWGOD:aot-patches.mjs}}
+'@ | Set-Content (Join-Path $ClawDir "aot-patches.mjs") -Encoding UTF8
+
 $patcherCode = @'
 {{CLAWGOD:patch.mjs}}
 '@
@@ -605,24 +615,28 @@ if ($LASTEXITCODE -ne 0) {
 # 2.1.271+ renders through Bun.ant.CellSegmenter, an Anthropic-private Bun
 # API; cli.cjs answers it with bun-ant-shim.cjs. Older builds use plain Bun
 # APIs and ignore the shim.
-$needsShim = $false
-$bunfsDir = Join-Path $ClawDir "bunfs"
-$targets = @()
-if (Test-Path $bunfsDir) {
-    $targets += Get-ChildItem -Path $bunfsDir -File -ErrorAction SilentlyContinue
-}
-$entry = Join-Path $ClawDir "cli.original.cjs"
-if (Test-Path $entry) { $targets += Get-Item $entry }
-# Scan every extracted chunk (`.js` and `.mjs`) plus the entry point, matching
-# the POSIX side, so the report fires when any of them references the API.
-$hit = $targets |
-    Select-String -Pattern 'Bun\.ant\.CellSegmenter' -List -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if ($hit) { $needsShim = $true }
-if ($needsShim) {
-    Write-Dim "Renderer runtime: Bun.ant.CellSegmenter (Claude >= 2.1.271) - served by bun-ant-shim.cjs"
+if (Test-Path (Join-Path $ClawDir "aot-manifest.json")) {
+    Write-Dim "Renderer runtime: native Bun AOT (BUNAOT01) - built-in Bun.ant renderer"
 } else {
-    Write-Dim "Renderer runtime: stock Bun APIs (shim present but unused)"
+    $needsShim = $false
+    $bunfsDir = Join-Path $ClawDir "bunfs"
+    $targets = @()
+    if (Test-Path $bunfsDir) {
+        $targets += Get-ChildItem -Path $bunfsDir -File -ErrorAction SilentlyContinue
+    }
+    $entry = Join-Path $ClawDir "cli.original.cjs"
+    if (Test-Path $entry) { $targets += Get-Item $entry }
+    # Scan every extracted chunk (`.js` and `.mjs`) plus the entry point, matching
+    # the POSIX side, so the report fires when any of them references the API.
+    $hit = $targets |
+        Select-String -Pattern 'Bun\.ant\.CellSegmenter' -List -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($hit) { $needsShim = $true }
+    if ($needsShim) {
+        Write-Dim "Renderer runtime: Bun.ant.CellSegmenter (Claude >= 2.1.271) - served by bun-ant-shim.cjs"
+    } else {
+        Write-Dim "Renderer runtime: stock Bun APIs (shim present but unused)"
+    }
 }
 
 # --- Create default configs -------------------------------------------

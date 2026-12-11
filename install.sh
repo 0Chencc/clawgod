@@ -72,7 +72,7 @@ if [ "$UNINSTALL" = "1" ]; then
       info "Removed ClawGod alias ($DIR/clawgod)"
     fi
   done
-  rm -rf "$CLAWGOD_DIR/node_modules" "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bun-runtime" "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/cli.original.js.bak" "$CLAWGOD_DIR/cli.original.cjs" "$CLAWGOD_DIR/cli.original.cjs.bak" "$CLAWGOD_DIR/source-backup.json" "$CLAWGOD_DIR/cli.js" "$CLAWGOD_DIR/cli.cjs" "$CLAWGOD_DIR/patch.mjs" "$CLAWGOD_DIR/ast-patches.mjs" "$CLAWGOD_DIR/acorn.mjs" "$CLAWGOD_DIR/acorn.LICENSE" "$CLAWGOD_DIR/patch.js" "$CLAWGOD_DIR/extract-natives.mjs" "$CLAWGOD_DIR/post-process.mjs" "$CLAWGOD_DIR/repatch.mjs" "$CLAWGOD_DIR/startup-check.cjs" "$CLAWGOD_DIR/startup-check.log" "$CLAWGOD_DIR/openai-proxy.cjs" "$CLAWGOD_DIR/feature-gates.cjs" "$CLAWGOD_DIR/runtime-helpers.cjs" "$CLAWGOD_DIR/bun-ant-shim.cjs" "$CLAWGOD_DIR/clawgod-import" "$CLAWGOD_DIR/claude.staged" "$CLAWGOD_DIR/.source-version"
+  rm -rf "$CLAWGOD_DIR/node_modules" "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bun-runtime" "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/cli.original.js.bak" "$CLAWGOD_DIR/cli.original.cjs" "$CLAWGOD_DIR/cli.original.cjs.bak" "$CLAWGOD_DIR/source-backup.json" "$CLAWGOD_DIR/aot-manifest.json" "$CLAWGOD_DIR/claude.aot" "$CLAWGOD_DIR/claude.aot.orig" "$CLAWGOD_DIR/cli.js" "$CLAWGOD_DIR/cli.cjs" "$CLAWGOD_DIR/patch.mjs" "$CLAWGOD_DIR/ast-patches.mjs" "$CLAWGOD_DIR/aot-patches.mjs" "$CLAWGOD_DIR/acorn.mjs" "$CLAWGOD_DIR/acorn.LICENSE" "$CLAWGOD_DIR/patch.js" "$CLAWGOD_DIR/extract-natives.mjs" "$CLAWGOD_DIR/post-process.mjs" "$CLAWGOD_DIR/repatch.mjs" "$CLAWGOD_DIR/startup-check.cjs" "$CLAWGOD_DIR/startup-check.log" "$CLAWGOD_DIR/openai-proxy.cjs" "$CLAWGOD_DIR/feature-gates.cjs" "$CLAWGOD_DIR/runtime-helpers.cjs" "$CLAWGOD_DIR/bun-ant-shim.cjs" "$CLAWGOD_DIR/clawgod-import" "$CLAWGOD_DIR/claude.staged" "$CLAWGOD_DIR/.source-version"
   hash -r 2>/dev/null
   info "ClawGod uninstalled"
   echo ""
@@ -6512,6 +6512,8 @@ if [ "$NO_UPGRADE" = "1" ]; then
     exit 1
   fi
   if [ -f "$CLAWGOD_DIR/source-backup.json" ] && {
+    [ ! -f "$CLAWGOD_DIR/aot-manifest.json" ] || [ -f "$CLAWGOD_DIR/claude.aot.orig" ];
+  } && {
     [ ! -f "$CLAWGOD_DIR/pathmap.json" ] || node -e '
 const paths = require(process.argv[1]);
 process.exit(Object.values(paths).every(entry => typeof entry.loader === "string") ? 0 : 1);
@@ -6635,9 +6637,10 @@ fi
 # ─── Snapshot existing installation for rollback on failure ──────────
 PREV_BACKUP_DIR=""
 ROLLBACK_FILES=(cli.original.cjs cli.original.cjs.bak cli.original.js .source-version
-  source-backup.json bunfs vendor pathmap.json extract-natives.mjs post-process.mjs
-  repatch.mjs openai-proxy.cjs feature-gates.cjs cli.cjs .clawgod-version
-  startup-check.cjs runtime-helpers.cjs bun-ant-shim.cjs patch.mjs ast-patches.mjs acorn.mjs acorn.LICENSE)
+  source-backup.json aot-manifest.json claude.aot claude.aot.orig bunfs vendor pathmap.json
+  extract-natives.mjs post-process.mjs repatch.mjs openai-proxy.cjs feature-gates.cjs cli.cjs
+  .clawgod-version startup-check.cjs runtime-helpers.cjs bun-ant-shim.cjs patch.mjs
+  ast-patches.mjs aot-patches.mjs acorn.mjs acorn.LICENSE)
 if [ -f "$CLAWGOD_DIR/cli.original.cjs" ] && [ -f "$CLAWGOD_DIR/.source-version" ]; then
   PREV_BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/clawgod-rollback-XXXXXX")
   for f in "${ROLLBACK_FILES[@]}"; do
@@ -6695,7 +6698,7 @@ cat > "$CLAWGOD_DIR/extract-natives.mjs" << 'EXTRACTOR_EOF'
  *   node extract-natives.mjs <binary-path> <output-dir>
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, chmodSync, constants } from 'node:fs';
 import { join, basename } from 'node:path';
 
 // ─── Format constants ────────────────────────────────────────────────
@@ -6704,6 +6707,11 @@ const TRAILER             = Buffer.from('\n---- Bun! ----\n');
 const BUN_SECTION_NAME    = '.bun';
 const OFFSET_STRUCT_SIZE  = 32;
 const MODULE_RECORD_SIZE  = 52;
+const BUNAOT_MAGIC        = Buffer.from('BUNAOT01', 'ascii');
+const BUNAOT_MIN_HEADER   = 0xe0;
+const BUNAOT_TOTAL_SIZE_OFF = 0x20;
+const BUNAOT_STRTAB_OFF   = 0xd8;
+const BUNAOT_STRTAB_LEN   = 0xdc;
 
 // loader id → name (also retained for chunk and asset loading semantics)
 const LOADERS = {
@@ -6966,6 +6974,26 @@ function parseModules(payload, offsets) {
   return out;
 }
 
+function findAotImage(payload) {
+  const searchLimit = Math.min(payload.length, 1024 * 1024);
+  const aotOffset = payload.subarray(0, searchLimit).indexOf(BUNAOT_MAGIC);
+  if (aotOffset === -1 || aotOffset + BUNAOT_MIN_HEADER > payload.length) return null;
+  const aotSize = payload.readUInt32LE(aotOffset + BUNAOT_TOTAL_SIZE_OFF);
+  const strTabOffset = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_OFF);
+  const strTabLength = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_LEN);
+  if (aotSize < BUNAOT_MIN_HEADER || aotOffset + aotSize > payload.length) return null;
+  if (strTabLength === 0 || strTabOffset + strTabLength > aotSize) return null;
+  return { aotOffset, aotSize, strTabOffset, strTabLength };
+}
+
+function copyBinaryCow(src, dst) {
+  try {
+    copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+  } catch {
+    copyFileSync(src, dst);
+  }
+}
+
 // ─── Output dispatch ─────────────────────────────────────────────────
 
 function napiBasename(name) {
@@ -7004,6 +7032,47 @@ function main() {
   mkdirSync(outputDir, { recursive: true });
 
   const entryMod = modules.find((m) => m.entry);
+  const aotInfo = findAotImage(payload);
+  if (entryMod && entryMod.content.length === 0) {
+    if (!aotInfo) {
+      die(`entry-point module '${entryMod.name}' is empty and no BUNAOT01 image was found`);
+    }
+    const strTab = payload.subarray(
+      aotInfo.aotOffset + aotInfo.strTabOffset,
+      aotInfo.aotOffset + aotInfo.strTabOffset + aotInfo.strTabLength,
+    );
+    const versionMatch = strTab.toString('latin1').match(/(\d+\.\d+\.\d+)\s*\(Claude Code\)/);
+    const version = versionMatch ? versionMatch[1] : 'unknown';
+    const isWin = section.os === 'win32';
+    const sourceBinary = isWin ? 'claude.aot.orig.exe' : 'claude.aot.orig';
+    const targetBinary = isWin ? 'claude.aot.exe' : 'claude.aot';
+    const sourceOut = join(outputDir, sourceBinary);
+    copyBinaryCow(binaryPath, sourceOut);
+    if (!isWin) chmodSync(sourceOut, 0o755);
+
+    const manifest = {
+      mode: 'aot',
+      format: section.format,
+      os: section.os,
+      arch: section.arch,
+      version,
+      binary: targetBinary,
+      sourceBinary,
+      sectionOffset: section.rawOffset,
+      sectionSize: section.rawSize,
+      payloadOffset: section.rawOffset + 8,
+      aotOffset: aotInfo.aotOffset,
+      aotSize: aotInfo.aotSize,
+      strTabOffset: aotInfo.strTabOffset,
+      strTabLength: aotInfo.strTabLength,
+    };
+    writeFileSync(join(outputDir, 'aot-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    console.log(`Mode:    BUNAOT01 (native AOT binary, v${version})`);
+    console.log(`  aot.bin  ${(buf.length / 1024 / 1024).toFixed(1)} MB → ${sourceOut}`);
+    console.log('Extracted: 1 AOT binary + aot-manifest.json');
+    return;
+  }
+
   const entryText = entryMod ? entryMod.content.toString('utf8') : '';
   // v2.1.245+ splits the app into an ESM chunk graph: the entry is a small
   // ~20KB ESM module static-importing sibling chunk modules + a handful of
@@ -7105,7 +7174,8 @@ EXTRACTOR_EOF
 # to $CLAWGOD_DIR/bunfs/ and vendor/<name>/<arch>-<os>/<name>.node, plus a
 # pathmap.json for post-process path rewriting.
 rm -rf "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/pathmap.json" \
-  "$CLAWGOD_DIR/cli.original.js" 2>/dev/null
+  "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/aot-manifest.json" \
+  "$CLAWGOD_DIR/claude.aot" "$CLAWGOD_DIR/claude.aot.orig" 2>/dev/null
 
 dim "Extracting cli.js + modules from $(echo "$NATIVE_BIN_LABEL") ..."
 node "$CLAWGOD_DIR/extract-natives.mjs" "$NATIVE_BIN" "$CLAWGOD_DIR" 2>&1 | while IFS= read -r line; do echo "  $line"; done
@@ -7113,7 +7183,7 @@ if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   err "Failed to extract from native binary"
   exit 1
 fi
-[ -f "$CLAWGOD_DIR/cli.original.js" ] || { err "cli.js missing after extraction"; exit 1; }
+[ -f "$CLAWGOD_DIR/cli.original.js" ] || [ -f "$CLAWGOD_DIR/aot-manifest.json" ] || { err "cli.js or aot-manifest.json missing after extraction"; exit 1; }
 
 # ─── Post-process cli.js for Bun runtime ──────────────────────
 # 0. Strip leading @bun pragma comments so Bun recognises the CJS wrapper
@@ -7136,6 +7206,85 @@ const here = realpathSync.native(dirname(fileURLToPath(import.meta.url)));
 const src = `${here}/cli.original.js`;
 const dst = `${here}/cli.original.cjs`;
 const pathMapFile = `${here}/pathmap.json`;
+const aotManifestFile = `${here}/aot-manifest.json`;
+
+if (existsSync(aotManifestFile)) {
+  const manifest = JSON.parse(readFileSync(aotManifestFile, 'utf8'));
+  const psScript =
+    "$p=if($env:HTTPS_PROXY){$env:HTTPS_PROXY}elseif($env:HTTP_PROXY){$env:HTTP_PROXY}else{$null};" +
+    "$u='https://github.com/0Chencc/clawgod/releases/latest/download/install.ps1';" +
+    "if($p){iex(irm -Proxy $p $u)}else{iex(irm $u)}";
+  const psB64 = Buffer.from(psScript, 'utf16le').toString('base64');
+  const launcher = `// ClawGod AOT launcher (Version: ${manifest.version || 'unknown'}, mode: BUNAOT01)
+'use strict';
+const { spawn, spawnSync } = require('child_process');
+const { existsSync } = require('fs');
+const { join } = require('path');
+
+const args = process.argv.slice(2);
+const sub = args[0];
+if (
+  (sub === 'update' || sub === 'upgrade') &&
+  !args.includes('--help') &&
+  !args.includes('-h') &&
+  globalThis.__clawgodPatches?.['update-redirect'] !== false
+) {
+  const ua = args.slice(1);
+  const vi = ua.indexOf('--version');
+  if (vi >= 0 && ua[vi + 1]) process.env.CLAWGOD_VERSION = ua[vi + 1];
+  if (ua.includes('--no-upgrade')) process.env.CLAWGOD_NO_UPGRADE = '1';
+  if (ua.includes('--tolerate-stale')) process.env.CLAWGOD_TOLERATE_STALE = '1';
+  if (ua.includes('--lean-off')) process.env.CLAWGOD_LEAN_OFF = '1';
+  if (ua.includes('--lean-on')) process.env.CLAWGOD_LEAN_ON = '1';
+  if (ua.includes('--lean-max')) process.env.CLAWGOD_LEAN_MAX = '1';
+  process.stderr.write("[clawgod] 'claude update' is handled by clawgod self-update.\\n[clawgod] To leave clawgod and use vanilla update: bash ~/.clawgod/install.sh --uninstall\\n[clawgod] Continuing now\\u2026\\n");
+  const isWin = process.platform === 'win32';
+  const cmd = isWin
+    ? ['powershell', '-NoProfile', '-EncodedCommand', ${JSON.stringify(psB64)}]
+    : ['bash', '-c', 'curl -fsSL https://github.com/0Chencc/clawgod/releases/latest/download/install.sh | bash'];
+  const r = spawnSync(cmd[0], cmd.slice(1), { stdio: 'inherit', env: process.env });
+  process.exit(r.status || 0);
+}
+
+const aotBin = join(__dirname, ${JSON.stringify(manifest.binary)});
+if (!existsSync(aotBin)) {
+  process.stderr.write('[clawgod] Patched AOT binary not found: ' + aotBin + '\\n');
+  process.exit(1);
+}
+
+// Spawn asynchronously so cli.cjs's in-process OpenAI proxy stays responsive.
+const child = spawn(aotBin, args, {
+  stdio: 'inherit',
+  env: process.env,
+});
+
+const onSigInt = () => {};
+const onSigTerm = () => { try { child.kill('SIGTERM'); } catch {} };
+const onSigHup = () => { try { child.kill('SIGHUP'); } catch {} };
+process.on('SIGINT', onSigInt);
+process.on('SIGTERM', onSigTerm);
+if (process.platform !== 'win32') process.on('SIGHUP', onSigHup);
+
+child.on('error', (err) => {
+  process.stderr.write('[clawgod] Failed to launch AOT binary: ' + err.message + '\\n');
+  process.exit(1);
+});
+
+child.on('close', (code, signal) => {
+  process.off('SIGINT', onSigInt);
+  process.off('SIGTERM', onSigTerm);
+  if (process.platform !== 'win32') process.off('SIGHUP', onSigHup);
+  if (signal) {
+    process.kill(process.pid, signal);
+    return;
+  }
+  process.exit(code ?? 1);
+});
+`;
+  writeFileSync(dst, launcher, 'utf8');
+  console.log(`cli.original.cjs: ${launcher.length} bytes (AOT launcher for ${manifest.binary}, v${manifest.version || 'unknown'})`);
+  process.exit(0);
+}
 
 let code = readFileSync(src, 'utf8');
 
@@ -7328,6 +7477,11 @@ rmSync(join(here, 'vendor'), { recursive: true, force: true });
 rmSync(join(here, 'bunfs'), { recursive: true, force: true });
 rmSync(join(here, 'pathmap.json'), { force: true });
 rmSync(join(here, 'cli.original.js'), { force: true });
+rmSync(join(here, 'aot-manifest.json'), { force: true });
+rmSync(join(here, 'claude.aot'), { force: true });
+rmSync(join(here, 'claude.aot.orig'), { force: true });
+rmSync(join(here, 'claude.aot.exe'), { force: true });
+rmSync(join(here, 'claude.aot.orig.exe'), { force: true });
 
 const runtime = process.execPath;
 
@@ -9287,6 +9441,394 @@ export function applyAstEdits(code, edits) {
 }
 AST_PATCHES_EOF
 
+cat > "$CLAWGOD_DIR/aot-patches.mjs" << 'AOT_PATCHES_EOF'
+#!/usr/bin/env node
+/**
+ * ClawGod Bun AOT (BUNAOT01) binary patcher.
+ *
+ * Claude Code >= 2.1.339 ships a Bun AOT-compiled image ("BUNAOT01") inside
+ * the .bun / __BUN,__bun section with zero-byte JS module entries. This module
+ * locates the BUNAOT01 string table, applies verified equal-length in-place
+ * patches from the clean native binary backup, and re-signs Mach-O outputs on
+ * macOS with an ad-hoc signature.
+ */
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+export const BUNAOT_MAGIC = Buffer.from('BUNAOT01', 'ascii');
+export const BUNAOT_MIN_HEADER = 0xe0;
+export const BUNAOT_TOTAL_SIZE_OFF = 0x20;
+export const BUNAOT_STRTAB_OFF = 0xd8;
+export const BUNAOT_STRTAB_LEN = 0xdc;
+
+// Equal-length replacements inside BUNAOT01's string table. Every entry is
+// validated at load time so a typo can never shift offsets inside the image.
+export const AOT_PATCHES = [
+  {
+    id: 'theme-logo-rgb',
+    feature: 'theme',
+    name: 'Logo + brand color → green (RGB dark)',
+    from: 'rgb(215,119,87)',
+    to:   'rgb(34,197, 94)',
+  },
+  {
+    id: 'theme-claude-rgb-light',
+    feature: 'theme',
+    name: 'Theme claude color → green (light)',
+    from: 'rgb(255,153,51)',
+    to:   'rgb(22,163, 74)',
+    optional: true,
+  },
+  {
+    id: 'theme-shimmer-rgb',
+    feature: 'theme',
+    name: 'Shimmer → green',
+    from: 'rgb(235,159,127)',
+    to:   'rgb(74, 222,128)',
+    optional: true,
+  },
+  {
+    id: 'theme-shimmer-rgb-alt',
+    feature: 'theme',
+    name: 'Shimmer alt → green',
+    from: 'rgb(245,149,117)',
+    to:   'rgb(74, 222,128)',
+    optional: true,
+  },
+  {
+    id: 'theme-shimmer-rgb-light',
+    feature: 'theme',
+    name: 'Shimmer light → green',
+    from: 'rgb(255,183,101)',
+    to:   'rgb(34, 197, 94)',
+    optional: true,
+  },
+  {
+    id: 'theme-hex',
+    feature: 'theme',
+    name: 'Hex brand color → green',
+    from: '#da7756',
+    to:   '#22c55e',
+    optional: true,
+  },
+  {
+    id: 'theme-hex-svg',
+    feature: 'theme',
+    name: 'SVG hex brand color → green',
+    from: '#d77757',
+    to:   '#22c55e',
+    optional: true,
+  },
+  {
+    id: 'wiggly-dove',
+    feature: 'wiggly-dove',
+    name: 'Block wiggly-dove Git/environment collection',
+    from: 'tengu_wiggly_dove',
+    to:   'tengu_wiggly_off_',
+  },
+  {
+    id: 'remote-settings-off',
+    feature: 'remote-settings',
+    name: 'Ignore enterprise-managed remote settings',
+    from: 'remote-settings.json',
+    to:   'remote-disabled.json',
+  },
+];
+
+for (const patch of AOT_PATCHES) {
+  if (Buffer.byteLength(patch.from, 'utf8') !== Buffer.byteLength(patch.to, 'utf8')) {
+    throw new Error(`AOT patch '${patch.id}' must be equal-length: ${patch.from.length} !== ${patch.to.length}`);
+  }
+}
+
+export function findAotImage(payload) {
+  // BUNAOT01 sits near the start of the .bun payload (page-aligned at 0x3ff8).
+  // Bound the scan to the leading 1 MiB so we never match random string data.
+  const searchLimit = Math.min(payload.length, 1024 * 1024);
+  const aotOffset = payload.subarray(0, searchLimit).indexOf(BUNAOT_MAGIC);
+  if (aotOffset === -1) return null;
+  if (aotOffset + BUNAOT_MIN_HEADER > payload.length) return null;
+
+  const aotSize = payload.readUInt32LE(aotOffset + BUNAOT_TOTAL_SIZE_OFF);
+  const strTabOffset = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_OFF);
+  const strTabLength = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_LEN);
+  if (aotSize < BUNAOT_MIN_HEADER || aotOffset + aotSize > payload.length) return null;
+  if (strTabLength === 0 || strTabOffset + strTabLength > aotSize) return null;
+
+  return { aotOffset, aotSize, strTabOffset, strTabLength };
+}
+
+export function locateAotStringTable(buf, manifest) {
+  const payloadOffset = manifest.payloadOffset;
+  const aotStart = payloadOffset + manifest.aotOffset;
+  if (aotStart < 0 || aotStart + BUNAOT_MIN_HEADER > buf.length) {
+    throw new Error('BUNAOT01 header offset out of bounds');
+  }
+  if (!buf.subarray(aotStart, aotStart + BUNAOT_MAGIC.length).equals(BUNAOT_MAGIC)) {
+    throw new Error('BUNAOT01 magic mismatch in binary');
+  }
+  const strTabOffset = buf.readUInt32LE(aotStart + BUNAOT_STRTAB_OFF);
+  const strTabLength = buf.readUInt32LE(aotStart + BUNAOT_STRTAB_LEN);
+  const strTabStart = aotStart + strTabOffset;
+  if (strTabLength === 0 || strTabStart + strTabLength > buf.length) {
+    throw new Error('BUNAOT01 string table out of bounds');
+  }
+  return { strTabStart, strTabLength };
+}
+
+export function readDisabledFeatures(dir, env = process.env) {
+  const disabled = new Set();
+  const patchesFile = join(dir, 'patches.json');
+  if (existsSync(patchesFile)) {
+    try {
+      const cfg = JSON.parse(readFileSync(patchesFile, 'utf8'));
+      if (cfg && typeof cfg === 'object') {
+        for (const [key, val] of Object.entries(cfg)) {
+          if (val === false) disabled.add(key);
+        }
+      }
+    } catch {}
+  }
+  for (const [key, val] of Object.entries(env)) {
+    if (!key.startsWith('CLAWGOD_FEATURE_')) continue;
+    const fid = key.slice('CLAWGOD_FEATURE_'.length).toLowerCase().replaceAll('_', '-');
+    const norm = String(val || '').trim().toLowerCase();
+    if (norm === '0' || norm === 'false' || norm === 'off') disabled.add(fid);
+    else if (norm === '1' || norm === 'true' || norm === 'on') disabled.delete(fid);
+  }
+  return disabled;
+}
+
+export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
+  const {
+    patches = AOT_PATCHES,
+    disabledFeatures = new Set(),
+    dryRun = false,
+    verify = false,
+    tolerateStale = false,
+    log = console.log,
+  } = options;
+  const strTab = buf.subarray(strTabStart, strTabStart + strTabLength);
+
+  let applied = 0;
+  let skipped = 0;
+  let failed = 0;
+  let tolerated = 0;
+  const toleratedNames = [];
+
+  for (const patch of patches) {
+    if (patch.feature && disabledFeatures.has(patch.feature)) {
+      log(`  ⏭  ${patch.name} (disabled by feature '${patch.feature}')`);
+      skipped++;
+      continue;
+    }
+
+    const fromBuf = Buffer.from(patch.from, 'utf8');
+    const toBuf = Buffer.from(patch.to, 'utf8');
+    const offsets = [];
+    let pos = -1;
+    while ((pos = strTab.indexOf(fromBuf, pos + 1)) !== -1) {
+      offsets.push(pos);
+    }
+
+    if (offsets.length === 0) {
+      if (strTab.indexOf(toBuf) !== -1) {
+        log(`  ✅ ${patch.name} (already applied)`);
+        applied++;
+      } else if (patch.optional) {
+        log(`  ⏭  ${patch.name} (not present in this version)`);
+        skipped++;
+      } else if (tolerateStale) {
+        log(`  ⚠️  ${patch.name} — string not found in BUNAOT01 table (tolerated)`);
+        tolerated++;
+        toleratedNames.push(patch.name);
+      } else {
+        log(`  ❌ ${patch.name} — string not found in BUNAOT01 table`);
+        failed++;
+      }
+      continue;
+    }
+
+    if (verify) {
+      log(`  ⬚  ${patch.name} — ${offsets.length} match(es), not yet applied`);
+      skipped++;
+      continue;
+    }
+
+    if (!dryRun) {
+      for (const offset of offsets) {
+        toBuf.copy(strTab, offset);
+      }
+    }
+    log(`  ✅ ${patch.name} (${offsets.length} replacement${offsets.length > 1 ? 's' : ''})`);
+    applied++;
+  }
+
+  return { applied, skipped, failed, tolerated, toleratedNames };
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+export function copyBinaryCow(src, dst) {
+  try {
+    copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+  } catch {
+    copyFileSync(src, dst);
+  }
+}
+
+export function signMachoBinary(targetPath) {
+  const res = spawnSync('codesign', ['--force', '--sign', '-', targetPath], {
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    throw new Error(`codesign failed for ${targetPath}: ${(res.stderr || res.error?.message || '').trim()}`);
+  }
+}
+
+export function writePatchedBinary(buf, targetPath, format, platform = process.platform) {
+  const tmp = `${targetPath}.${process.pid}.tmp`;
+  writeFileSync(tmp, buf);
+  if (platform !== 'win32') chmodSync(tmp, 0o755);
+  try {
+    renameSync(tmp, targetPath);
+  } catch (err) {
+    // On Windows a running process may temporarily prevent rename over target.
+    try {
+      copyFileSync(tmp, targetPath);
+      rmSync(tmp, { force: true });
+    } catch {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+  }
+  if (format === 'Mach-O' && platform === 'darwin') {
+    signMachoBinary(targetPath);
+  }
+}
+
+export function runAotPatcher({
+  dir,
+  manifestPath,
+  cleanSourcePath,
+  dryRun = false,
+  verify = false,
+  revert = false,
+  captureCleanSource = false,
+  tolerateStale = false,
+}) {
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const sourcePath = join(dir, manifest.sourceBinary);
+  const targetPath = join(dir, manifest.binary);
+  const version = manifest.version || 'unknown';
+
+  if (!existsSync(sourcePath)) {
+    console.error(`Clean AOT source binary not found: ${sourcePath}. Reinstall Claude ${version} without --no-upgrade.`);
+    process.exit(1);
+  }
+
+  if (captureCleanSource) {
+    const size = statSync(sourcePath).size;
+    const sha256 = sha256File(sourcePath);
+    const snapshot = {
+      format: 2,
+      mode: 'aot',
+      version,
+      sourceBinary: manifest.sourceBinary,
+      size,
+      sha256,
+    };
+    const tmp = `${cleanSourcePath}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + '\n');
+    renameSync(tmp, cleanSourcePath);
+    console.log(`Saved clean source: 1 AOT binary (v${version}, ${(size / 1024 / 1024).toFixed(1)} MB)`);
+    process.exit(0);
+  }
+
+  if (revert) {
+    copyBinaryCow(sourcePath, targetPath);
+    if (process.platform !== 'win32') chmodSync(targetPath, 0o755);
+    console.log(`Reverted AOT binary from clean backup (${manifest.binary})`);
+    process.exit(0);
+  }
+
+  if (existsSync(cleanSourcePath) && !verify) {
+    try {
+      const snapshot = JSON.parse(readFileSync(cleanSourcePath, 'utf8'));
+      const size = statSync(sourcePath).size;
+      if (
+        snapshot.format !== 2 ||
+        snapshot.mode !== 'aot' ||
+        snapshot.version !== version ||
+        snapshot.sourceBinary !== manifest.sourceBinary ||
+        snapshot.size !== size ||
+        sha256File(sourcePath) !== snapshot.sha256
+      ) {
+        throw new Error('clean AOT binary hash or version does not match backup');
+      }
+      console.log(`Using clean source backup: 1 AOT binary (v${version})`);
+    } catch (error) {
+      console.error(`Invalid clean-source backup: ${error.message}. Reinstall Claude ${version} without --no-upgrade.`);
+      process.exit(1);
+    }
+  }
+
+  const readPath = verify && existsSync(targetPath) ? targetPath : sourcePath;
+  const buf = Buffer.from(readFileSync(readPath));
+  const { strTabStart, strTabLength } = locateAotStringTable(buf, manifest);
+
+  console.log(`\n${'═'.repeat(55)}`);
+  console.log('  ClawGod (AOT binary)');
+  console.log(`  Target: ${manifest.binary} (v${version}) [BUNAOT01, ${manifest.format}]`);
+  console.log(`  Mode: ${dryRun ? 'DRY RUN' : verify ? 'VERIFY' : 'APPLY'}${tolerateStale ? ' (stale tolerated)' : ''}`);
+  console.log(`${'═'.repeat(55)}\n`);
+
+  const disabledFeatures = readDisabledFeatures(dir);
+  const result = applyAotPatches(buf, strTabStart, strTabLength, {
+    disabledFeatures,
+    dryRun,
+    verify,
+    tolerateStale,
+  });
+
+  console.log(`\n${'─'.repeat(55)}`);
+  console.log(
+    `  Result: ${result.applied} applied, ${result.skipped} skipped, ${result.failed} failed` +
+    (result.tolerated > 0 ? `, ${result.tolerated} tolerated` : ''),
+  );
+  if (result.tolerated > 0) {
+    console.log(`  Tolerated (skipped, upstream behavior kept): ${result.toleratedNames.join('; ')}`);
+  }
+
+  if (result.failed > 0) {
+    console.error('Patching failed; AOT binary was not written.');
+    process.exit(1);
+  }
+
+  if (!dryRun && !verify) {
+    writePatchedBinary(buf, targetPath, manifest.format);
+    console.log(`  📝 Written: ${manifest.binary} (${(buf.length / 1024 / 1024).toFixed(1)} MB)`);
+  }
+
+  console.log(`${'═'.repeat(55)}\n`);
+  process.exit(0);
+}
+AOT_PATCHES_EOF
+
 cat > "$CLAWGOD_DIR/patch.mjs" << 'PATCHER_EOF'
 #!/usr/bin/env node
 /**
@@ -9301,6 +9843,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const TARGET = join(__dirname, 'cli.original.cjs');
 const BACKUP = TARGET + '.bak';
 const CLEAN_SOURCE = join(__dirname, 'source-backup.json');
+const AOT_MANIFEST = join(__dirname, 'aot-manifest.json');
 
 // ─── Feature registry (toggle units) ─────────────────────
 // A feature is the user-facing unit toggled via ~/.clawgod/patches.json
@@ -10126,6 +10669,20 @@ if (dumpFeatures) {
   }
 })();
 
+if (existsSync(AOT_MANIFEST)) {
+  const { runAotPatcher } = await import('./aot-patches.mjs');
+  runAotPatcher({
+    dir: __dirname,
+    manifestPath: AOT_MANIFEST,
+    cleanSourcePath: CLEAN_SOURCE,
+    dryRun,
+    verify,
+    revert,
+    captureCleanSource,
+    tolerateStale,
+  });
+}
+
 // The patcher itself is unconditionally stateless w.r.t. feature config:
 // every patch always bakes in. Whether a toggleable patch's effect is ON
 // is decided at claude launch (wrapper loads patches.json +
@@ -10442,7 +10999,9 @@ fi
 # API; cli.cjs answers it with bun-ant-shim.cjs. Older builds use plain Bun
 # APIs and ignore the shim. Named explicitly so support threads can tell the
 # two paths apart at a glance.
-if grep -rqs "Bun\.ant\.CellSegmenter" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/cli.original.cjs" 2>/dev/null; then
+if [ -f "$CLAWGOD_DIR/aot-manifest.json" ]; then
+  info "Renderer runtime: native Bun AOT (BUNAOT01) — built-in Bun.ant renderer"
+elif grep -rqs "Bun\.ant\.CellSegmenter" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/cli.original.cjs" 2>/dev/null; then
   info "Renderer runtime: Bun.ant.CellSegmenter (Claude >= 2.1.271) — served by bun-ant-shim.cjs"
 else
   info "Renderer runtime: stock Bun APIs (shim present but unused)"

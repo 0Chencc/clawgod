@@ -72,7 +72,7 @@ if [ "$UNINSTALL" = "1" ]; then
       info "Removed ClawGod alias ($DIR/clawgod)"
     fi
   done
-  rm -rf "$CLAWGOD_DIR/node_modules" "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bun-runtime" "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/cli.original.js.bak" "$CLAWGOD_DIR/cli.original.cjs" "$CLAWGOD_DIR/cli.original.cjs.bak" "$CLAWGOD_DIR/source-backup.json" "$CLAWGOD_DIR/cli.js" "$CLAWGOD_DIR/cli.cjs" "$CLAWGOD_DIR/patch.mjs" "$CLAWGOD_DIR/ast-patches.mjs" "$CLAWGOD_DIR/acorn.mjs" "$CLAWGOD_DIR/acorn.LICENSE" "$CLAWGOD_DIR/patch.js" "$CLAWGOD_DIR/extract-natives.mjs" "$CLAWGOD_DIR/post-process.mjs" "$CLAWGOD_DIR/repatch.mjs" "$CLAWGOD_DIR/startup-check.cjs" "$CLAWGOD_DIR/startup-check.log" "$CLAWGOD_DIR/openai-proxy.cjs" "$CLAWGOD_DIR/feature-gates.cjs" "$CLAWGOD_DIR/runtime-helpers.cjs" "$CLAWGOD_DIR/bun-ant-shim.cjs" "$CLAWGOD_DIR/clawgod-import" "$CLAWGOD_DIR/claude.staged" "$CLAWGOD_DIR/.source-version"
+  rm -rf "$CLAWGOD_DIR/node_modules" "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bun-runtime" "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/cli.original.js.bak" "$CLAWGOD_DIR/cli.original.cjs" "$CLAWGOD_DIR/cli.original.cjs.bak" "$CLAWGOD_DIR/source-backup.json" "$CLAWGOD_DIR/aot-manifest.json" "$CLAWGOD_DIR/claude.aot" "$CLAWGOD_DIR/claude.aot.orig" "$CLAWGOD_DIR/cli.js" "$CLAWGOD_DIR/cli.cjs" "$CLAWGOD_DIR/patch.mjs" "$CLAWGOD_DIR/ast-patches.mjs" "$CLAWGOD_DIR/aot-patches.mjs" "$CLAWGOD_DIR/acorn.mjs" "$CLAWGOD_DIR/acorn.LICENSE" "$CLAWGOD_DIR/patch.js" "$CLAWGOD_DIR/extract-natives.mjs" "$CLAWGOD_DIR/post-process.mjs" "$CLAWGOD_DIR/repatch.mjs" "$CLAWGOD_DIR/startup-check.cjs" "$CLAWGOD_DIR/startup-check.log" "$CLAWGOD_DIR/openai-proxy.cjs" "$CLAWGOD_DIR/feature-gates.cjs" "$CLAWGOD_DIR/runtime-helpers.cjs" "$CLAWGOD_DIR/bun-ant-shim.cjs" "$CLAWGOD_DIR/clawgod-import" "$CLAWGOD_DIR/claude.staged" "$CLAWGOD_DIR/.source-version"
   hash -r 2>/dev/null
   info "ClawGod uninstalled"
   echo ""
@@ -180,6 +180,8 @@ if [ "$NO_UPGRADE" = "1" ]; then
     exit 1
   fi
   if [ -f "$CLAWGOD_DIR/source-backup.json" ] && {
+    [ ! -f "$CLAWGOD_DIR/aot-manifest.json" ] || [ -f "$CLAWGOD_DIR/claude.aot.orig" ];
+  } && {
     [ ! -f "$CLAWGOD_DIR/pathmap.json" ] || node -e '
 const paths = require(process.argv[1]);
 process.exit(Object.values(paths).every(entry => typeof entry.loader === "string") ? 0 : 1);
@@ -303,9 +305,10 @@ fi
 # ─── Snapshot existing installation for rollback on failure ──────────
 PREV_BACKUP_DIR=""
 ROLLBACK_FILES=(cli.original.cjs cli.original.cjs.bak cli.original.js .source-version
-  source-backup.json bunfs vendor pathmap.json extract-natives.mjs post-process.mjs
-  repatch.mjs openai-proxy.cjs feature-gates.cjs cli.cjs .clawgod-version
-  startup-check.cjs runtime-helpers.cjs bun-ant-shim.cjs patch.mjs ast-patches.mjs acorn.mjs acorn.LICENSE)
+  source-backup.json aot-manifest.json claude.aot claude.aot.orig bunfs vendor pathmap.json
+  extract-natives.mjs post-process.mjs repatch.mjs openai-proxy.cjs feature-gates.cjs cli.cjs
+  .clawgod-version startup-check.cjs runtime-helpers.cjs bun-ant-shim.cjs patch.mjs
+  ast-patches.mjs aot-patches.mjs acorn.mjs acorn.LICENSE)
 if [ -f "$CLAWGOD_DIR/cli.original.cjs" ] && [ -f "$CLAWGOD_DIR/.source-version" ]; then
   PREV_BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/clawgod-rollback-XXXXXX")
   for f in "${ROLLBACK_FILES[@]}"; do
@@ -353,7 +356,8 @@ EXTRACTOR_EOF
 # to $CLAWGOD_DIR/bunfs/ and vendor/<name>/<arch>-<os>/<name>.node, plus a
 # pathmap.json for post-process path rewriting.
 rm -rf "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/pathmap.json" \
-  "$CLAWGOD_DIR/cli.original.js" 2>/dev/null
+  "$CLAWGOD_DIR/cli.original.js" "$CLAWGOD_DIR/aot-manifest.json" \
+  "$CLAWGOD_DIR/claude.aot" "$CLAWGOD_DIR/claude.aot.orig" 2>/dev/null
 
 dim "Extracting cli.js + modules from $(echo "$NATIVE_BIN_LABEL") ..."
 node "$CLAWGOD_DIR/extract-natives.mjs" "$NATIVE_BIN" "$CLAWGOD_DIR" 2>&1 | while IFS= read -r line; do echo "  $line"; done
@@ -361,7 +365,7 @@ if [ "${PIPESTATUS[0]}" -ne 0 ]; then
   err "Failed to extract from native binary"
   exit 1
 fi
-[ -f "$CLAWGOD_DIR/cli.original.js" ] || { err "cli.js missing after extraction"; exit 1; }
+[ -f "$CLAWGOD_DIR/cli.original.js" ] || [ -f "$CLAWGOD_DIR/aot-manifest.json" ] || { err "cli.js or aot-manifest.json missing after extraction"; exit 1; }
 
 # ─── Post-process cli.js for Bun runtime ──────────────────────
 # 0. Strip leading @bun pragma comments so Bun recognises the CJS wrapper
@@ -462,6 +466,10 @@ cat > "$CLAWGOD_DIR/ast-patches.mjs" << 'AST_PATCHES_EOF'
 {{CLAWGOD:ast-patches.mjs}}
 AST_PATCHES_EOF
 
+cat > "$CLAWGOD_DIR/aot-patches.mjs" << 'AOT_PATCHES_EOF'
+{{CLAWGOD:aot-patches.mjs}}
+AOT_PATCHES_EOF
+
 cat > "$CLAWGOD_DIR/patch.mjs" << 'PATCHER_EOF'
 {{CLAWGOD:patch.mjs}}
 
@@ -498,7 +506,9 @@ fi
 # API; cli.cjs answers it with bun-ant-shim.cjs. Older builds use plain Bun
 # APIs and ignore the shim. Named explicitly so support threads can tell the
 # two paths apart at a glance.
-if grep -rqs "Bun\.ant\.CellSegmenter" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/cli.original.cjs" 2>/dev/null; then
+if [ -f "$CLAWGOD_DIR/aot-manifest.json" ]; then
+  info "Renderer runtime: native Bun AOT (BUNAOT01) — built-in Bun.ant renderer"
+elif grep -rqs "Bun\.ant\.CellSegmenter" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/cli.original.cjs" 2>/dev/null; then
   info "Renderer runtime: Bun.ant.CellSegmenter (Claude >= 2.1.271) — served by bun-ant-shim.cjs"
 else
   info "Renderer runtime: stock Bun APIs (shim present but unused)"

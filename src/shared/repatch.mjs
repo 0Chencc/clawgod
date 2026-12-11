@@ -19,6 +19,11 @@ rmSync(join(here, 'vendor'), { recursive: true, force: true });
 rmSync(join(here, 'bunfs'), { recursive: true, force: true });
 rmSync(join(here, 'pathmap.json'), { force: true });
 rmSync(join(here, 'cli.original.js'), { force: true });
+rmSync(join(here, 'aot-manifest.json'), { force: true });
+rmSync(join(here, 'claude.aot'), { force: true });
+rmSync(join(here, 'claude.aot.orig'), { force: true });
+rmSync(join(here, 'claude.aot.exe'), { force: true });
+rmSync(join(here, 'claude.aot.orig.exe'), { force: true });
 
 const runtime = process.execPath;
 
