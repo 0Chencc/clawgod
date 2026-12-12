@@ -1,8 +1,7 @@
 name: Compat Daily
 
-# Runs the Linux, macOS, and Windows installers end-to-end against the current latest
-# Claude Code from npm. Catches upstream compatibility changes as well as
-# platform-specific extraction, path-rewriting, and launcher regressions.
+# Runs installer smoke tests against a supported Claude Code release on PRs,
+# and against npm latest on scheduled/manual runs to catch upstream changes.
 
 on:
   schedule:
@@ -126,6 +125,7 @@ jobs:
       SMOKE_PLATFORM: ${{ matrix.platform }}
       SMOKE_RUNNER: ${{ matrix.os }}
       EXPECTED_ARCH: ${{ matrix.arch }}
+      CLAWGOD_VERSION: ${{ github.event_name == 'pull_request' && '2.1.285' || 'latest' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -505,6 +505,7 @@ jobs:
 
   windows-smoke:
     name: Windows smoke (PowerShell 5.1, Claude ${{ matrix.claude }})
+    if: github.event_name != 'pull_request' || matrix.claude != 'latest'
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
