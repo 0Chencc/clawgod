@@ -9527,7 +9527,8 @@ const IMAGE_SECTIONS_FORMAT_5 = 27;
 const IMAGE_SECTIONS_FORMAT_6 = 28;
 const NUMBERS_OFF = 0x224;
 const IMAGE_ALIGNMENT = 16384;
-const HEADER_RECORD_SIZE = 24;
+const HEADER_RECORD_SIZE = 24; // fixed-address images (address !== 0)
+const COMPACT_HEADER_RECORD_SIZE = 8; // relocatable images (address === 0)
 const MAX_LONGSTRING_CHARS = 1024 * 1024;
 const MAX_BLANK_RECORD_CHARS = 100000;
 
@@ -9932,21 +9933,42 @@ export function buildAotRecords(buf, image) {
   };
   const section = (index) => sections[index] || { offset: 0, size: 0 };
 
-  // Header records: 24-byte native StringImpl layouts.
+  // Header records have two layouts:
+  // - fixed-address images (address !== 0): 24-byte native StringImpl records
+  //   { refCount, length, characters VA, hashAndFlags, unused };
+  // - relocatable images (address === 0, e.g. macOS ARM64 and Windows x64):
+  //   8-byte compact entries whose first word packs
+  //   (Text-relative offset << 8) | (length & 0xff), second word hashAndFlags.
+  // A compact entry with a zero length byte is a longer string whose length is
+  // not stored inline; skip it rather than guess. Only parse a layout when the
+  // section size matches its record width exactly: reading 8-byte entries in
+  // 24-byte strides would fabricate ranges.
   const headers = section(SEC_STRING_HEADERS);
-  const headerRecords = Math.floor(headers.size / HEADER_RECORD_SIZE);
-  let headerCount = Number.isInteger(image.endOfStringHeaders) ? image.endOfStringHeaders : 0;
-  if (headerCount <= 0) headerCount = headerRecords;
-  headerCount = Math.min(headerCount, headerRecords);
+  const headerCount = Number.isInteger(image.endOfStringHeaders) && image.endOfStringHeaders > 0
+    ? image.endOfStringHeaders
+    : 0;
   const headerBase = imageStart + headers.offset;
   const textBaseVa = address + image.textOffset;
-  for (let i = 0; i < headerCount; i++) {
-    const p = headerBase + i * HEADER_RECORD_SIZE;
-    const length = buf.readUInt32LE(p + 4);
-    if (length === 0) continue;
-    const characters = Number(buf.readBigUInt64LE(p + 8));
-    if (!Number.isSafeInteger(characters) || characters === 0) continue;
-    add('header', characters - textBaseVa, length);
+  const fixedHeaderRecords =
+    address !== 0 && headerCount > 0 && headers.size === headerCount * HEADER_RECORD_SIZE;
+  const compactHeaderRecords =
+    address === 0 && headerCount > 0 && headers.size === headerCount * COMPACT_HEADER_RECORD_SIZE;
+  if (fixedHeaderRecords) {
+    for (let i = 0; i < headerCount; i++) {
+      const p = headerBase + i * HEADER_RECORD_SIZE;
+      const length = buf.readUInt32LE(p + 4);
+      if (length === 0) continue;
+      const characters = Number(buf.readBigUInt64LE(p + 8));
+      if (!Number.isSafeInteger(characters) || characters === 0) continue;
+      add('header', characters - textBaseVa, length);
+    }
+  } else if (compactHeaderRecords) {
+    for (let i = 0; i < headerCount; i++) {
+      const packed = buf.readUInt32LE(headerBase + i * COMPACT_HEADER_RECORD_SIZE);
+      const charLength = packed & 0xff;
+      if (charLength === 0) continue; // long-string entry: length not inline
+      add('header', packed >>> 8, charLength);
+    }
   }
 
   const strings = section(SEC_STRINGS);
@@ -10134,8 +10156,8 @@ export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
     return null;
   };
 
-  const claim = (spans) => {
-    for (const span of spans) claimed.push({ start: span.start, end: span.end });
+  const claim = (spans, name) => {
+    for (const span of spans) claimed.push({ start: span.start, end: span.end, name });
   };
 
   for (const patch of patches) {
@@ -10189,15 +10211,15 @@ export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
       const bytesPerChar = matchedEncoding === 'utf16le' ? 2 : 1;
       const anchor = Buffer.from(patch.from, matchedEncoding);
       const spans = [];
-      let fatal = null;
+      let unresolved = null;
       for (const rel of occurrences) {
         const record = findCoveringRecord(rel, anchor.length, bytesPerChar);
         if (!record) {
-          fatal = `no string record covers anchor at Text+0x${rel.toString(16)} (no-string-record)`;
+          unresolved = `no string record covers anchor at Text+0x${rel.toString(16)} (no-string-record)`;
           break;
         }
         if (record.charLength > MAX_BLANK_RECORD_CHARS) {
-          fatal = `record at Text+0x${record.byteStart.toString(16)} has ${record.charLength} chars (over the ${MAX_BLANK_RECORD_CHARS}-char cap)`;
+          unresolved = `record at Text+0x${record.byteStart.toString(16)} has ${record.charLength} chars (over the ${MAX_BLANK_RECORD_CHARS}-char cap)`;
           break;
         }
         spans.push({
@@ -10208,9 +10230,21 @@ export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
           byteStart: record.byteStart,
         });
       }
-      if (fatal) {
-        log(`  ❌ ${patch.name} — ${fatal}`);
-        failed++;
+      if (unresolved) {
+        // A missing or oversized record is an upstream-format change, not a
+        // descriptor bug: an optional prompt may skip and --tolerate-stale may
+        // tolerate it, but a required prompt still fails the install.
+        if (patch.optional) {
+          log(`  ⚠️  ${patch.name} — ${unresolved} (optional, skipped)`);
+          skipped++;
+        } else if (tolerateStale) {
+          log(`  ⚠️  ${patch.name} — ${unresolved} (tolerated)`);
+          tolerated++;
+          toleratedNames.push(patch.name);
+        } else {
+          log(`  ❌ ${patch.name} — ${unresolved}`);
+          failed++;
+        }
         continue;
       }
 
@@ -10247,7 +10281,7 @@ export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
           }
         }
       }
-      claim(unique);
+      claim(unique, patch.name);
       const detail = unique.map((s) => `${s.kind} 0x${s.byteStart.toString(16)}/${s.charLength}`).join(', ');
       log(`  ✅ ${patch.name} (${unique.length} record${unique.length > 1 ? 's' : ''} blanked: ${detail})`);
       applied++;
@@ -10323,7 +10357,7 @@ export function applyAotPatches(buf, strTabStart, strTabLength, options = {}) {
         toBuf.copy(buf, textStart + rel);
       }
     }
-    claim(spans);
+    claim(spans, patch.name);
     log(`  ✅ ${patch.name} (${matches.length} replacement${matches.length > 1 ? 's' : ''})`);
     applied++;
   }

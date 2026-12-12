@@ -7,7 +7,7 @@
  * Text/Strings/StringHeaders/LongStrings/StringConstants sections — and drive the
  * resolver over them. No real ~300 MB binary is required.
  *
- * Sabotage invariant (test 7): an anchor that exists in Text but is not covered by
+ * Sabotage invariant (test 9): an anchor that exists in Text but is not covered by
  * any string record MUST be reported as a failure and MUST NOT be blanked. Remove
  * the record-coverage check and this test turns red: either the uncovered anchor
  * is blanked anyway, or an unrelated nearby decoy record gets blanked instead.
@@ -24,6 +24,7 @@ const {
   AOT_PATCHES,
   BUNAOT_MAGIC,
   applyAotPatches,
+  buildAotRecords,
   findAotImage,
   locateAotStringTable,
   readDisabledFeatures,
@@ -35,6 +36,7 @@ for (const [name, value] of Object.entries({
   findAotImage,
   locateAotStringTable,
   applyAotPatches,
+  buildAotRecords,
   readDisabledFeatures,
 })) {
   assert.equal(
@@ -62,6 +64,7 @@ const SECTION_STRING_CONSTANTS = 15;
 const SECTION_STRING_HEADERS = 17;
 
 const HEADER_RECORD_SIZE = 24;
+const COMPACT_HEADER_RECORD_SIZE = 8;
 
 const IMAGE_SIZE_OFF = 0x20;
 const CODE_OFFSET_OFF = 0x28;
@@ -81,11 +84,21 @@ const FLAG_CODED = 1 << 31;
 const PAD_BETWEEN_STRINGS = 8; // zero bytes so records/anchors never touch
 
 class SyntheticAotImage {
-  constructor({ formatVersion = 5, imageSize = IMAGE_SIZE, address = 0x10000000 } = {}) {
+  constructor({
+    formatVersion = 5,
+    imageSize = IMAGE_SIZE,
+    address = 0x10000000,
+    headerLayout = HEADER_RECORD_SIZE,
+  } = {}) {
     assert.ok(formatVersion === 5 || formatVersion === 6, `unsupported format ${formatVersion}`);
+    assert.ok(
+      headerLayout === HEADER_RECORD_SIZE || headerLayout === COMPACT_HEADER_RECORD_SIZE,
+      `unsupported header layout ${headerLayout}`,
+    );
     this.formatVersion = formatVersion;
     this.sectionCount = formatVersion <= 5 ? 27 : 28;
     this.imageSize = imageSize;
+    this.headerLayout = headerLayout;
     this.address = BigInt(address);
     this.buf = Buffer.alloc(imageSize);
     this.textCursor = 0x10; // Text-relative byte offset; keep entries off offset 0
@@ -114,8 +127,15 @@ class SyntheticAotImage {
   }
 
   // Header record: 24-byte StringImpl layout, characters VA = address + textOffset + rel.
+  // In compact mode the record is (Text-relative offset << 8) | length in one word.
   addHeaderString(text, encoding = 'latin1') {
+    if (this.headerLayout === COMPACT_HEADER_RECORD_SIZE && text.length > 0xff) {
+      throw new Error('compact header string length must fit one byte');
+    }
     const placed = this._place(text, encoding);
+    if (this.headerLayout === COMPACT_HEADER_RECORD_SIZE && placed.rel > 0xffffff) {
+      throw new Error('compact header string offset must fit 24 bits');
+    }
     const index = this.headers.length;
     this.headers.push({ length: text.length, rel: placed.rel });
     this._pushStringsWord(
@@ -205,7 +225,7 @@ class SyntheticAotImage {
     };
     sections[SECTION_STRING_HEADERS] = {
       offset: STRING_HEADERS_OFF,
-      size: this.headers.length * HEADER_RECORD_SIZE,
+      size: this.headers.length * this.headerLayout,
     };
 
     for (let i = 0; i < this.sectionCount; i += 1) {
@@ -248,7 +268,13 @@ class SyntheticAotImage {
       buf.writeUInt32LE(0xdeadbeef, STRING_CONSTANTS_OFF + (this.stringConstantWords.length + i) * 4);
     }
     this.headers.forEach((header, i) => {
-      const off = STRING_HEADERS_OFF + i * HEADER_RECORD_SIZE;
+      const off = STRING_HEADERS_OFF + i * this.headerLayout;
+      if (this.headerLayout === COMPACT_HEADER_RECORD_SIZE) {
+        // Relocatable layout: (Text offset << 8) | length, then hashAndFlags.
+        buf.writeUInt32LE((header.rel * 256 + header.length) >>> 0, off);
+        buf.writeUInt32LE(0x12000000, off + 4); // hashAndFlags
+        return;
+      }
       buf.writeUInt32LE(1, off); // refCount
       buf.writeUInt32LE(header.length, off + 4); // length in characters
       buf.writeBigUInt64LE(this.address + BigInt(TEXT_OFFSET + header.rel), off + 8); // characters VA
@@ -825,11 +851,12 @@ test('overlapping replace spans are refused, not silently applied', () => {
 
   let threw = false;
   let result = null;
+  const logs = [];
   try {
     result = applyAotPatches(payload, located.strTabStart, located.strTabLength, {
       patches: [first, second],
       image: located.image,
-      log() {},
+      log: (...args) => logs.push(args.join(' ')),
     });
   } catch {
     threw = true;
@@ -839,6 +866,135 @@ test('overlapping replace spans are refused, not silently applied', () => {
     threw || (result && result.failed > 0),
     `overlapping spans must be refused (applied=${result ? result.applied : 'n/a'}, ` +
       `failed=${result ? result.failed : 'n/a'})`,
+  );
+  if (result && result.failed > 0) {
+    const text = logs.join('\n');
+    assert.match(text, /Overlap A/, 'conflict must name the patch that already claimed the span');
+    assert.doesNotMatch(text, /undefined/, 'conflict name must never print as undefined');
+  }
+});
+
+// ── 11. blankRecord: no covering record respects optional / tolerate-stale ──
+test('blankRecord without a covering record skips when optional and tolerates with --tolerate-stale', () => {
+  const anchor = 'UNCOVERED_ANCHOR_FOR_OPTIONAL_TEST';
+  const builder = new SyntheticAotImage();
+  builder.addHeaderString('UNRELATED_HEADER_DECOY', 'latin1');
+  builder.placePlainText(anchor, 'latin1');
+  const { payload, located, text } = finalize(builder);
+
+  const base = { blankRecord: true, encoding: 'auto', from: anchor };
+  const optional = { ...base, id: 'uncovered-optional', name: 'Uncovered optional', optional: true };
+  const optionalRun = runPatches(Buffer.from(payload), located, { patches: [optional] });
+  assert.equal(optionalRun.result.failed, 0, 'an optional blank must not fail the install');
+  assert.equal(optionalRun.result.skipped, 1, 'an optional unresolvable blank must be skipped');
+  assert.equal(optionalRun.result.applied, 0);
+  assert.match(optionalRun.logs.join('\n'), /optional, skipped/);
+
+  const required = { ...base, id: 'uncovered-required', name: 'Uncovered required' };
+  const tolerantRun = runPatches(Buffer.from(payload), located, {
+    patches: [required],
+    tolerateStale: true,
+  });
+  assert.equal(tolerantRun.result.failed, 0, '--tolerate-stale must suppress the failure');
+  assert.equal(tolerantRun.result.tolerated, 1);
+  assert.deepEqual(tolerantRun.result.toleratedNames, ['Uncovered required']);
+  assert.match(tolerantRun.logs.join('\n'), /tolerated/);
+
+  assert.equal(
+    countOccurrences(text, Buffer.from(anchor, 'latin1')),
+    1,
+    'the uncovered anchor must stay intact in both runs',
+  );
+});
+
+// ── 12. Relocatable 8-byte StringHeaders ───────────────────────────────────
+test('compact 8-byte StringHeaders parse only on relocatable images with an exact layout match', () => {
+  // (a) compact entry decodes to the exact Text range
+  const compact = new SyntheticAotImage({ address: 0, headerLayout: COMPACT_HEADER_RECORD_SIZE });
+  const short = compact.addHeaderString('COMPACT_HEADER_SHORT', 'latin1');
+  const first = finalize(compact);
+  const compactRecords = buildAotRecords(first.payload, first.located.image).filter(
+    (record) => record.kind === 'header',
+  );
+  assert.equal(compactRecords.length, 1, 'one compact header entry must produce one record');
+  assert.equal(compactRecords[0].byteStart, short.rel);
+  assert.equal(compactRecords[0].charLength, short.charLength);
+
+  // (b) blankRecord can use a compact header record end to end
+  const anchor = 'COMPACT_ANCHOR_INSIDE_HEADER';
+  const text = `prefix ${anchor} suffix`;
+  const blankBuilder = new SyntheticAotImage({ address: 0, headerLayout: COMPACT_HEADER_RECORD_SIZE });
+  const placed = blankBuilder.addHeaderString(text, 'latin1');
+  const second = finalize(blankBuilder);
+  const patch = {
+    id: 'compact-blank',
+    name: 'Compact blank',
+    from: anchor,
+    blankRecord: true,
+    encoding: 'auto',
+  };
+  const { result } = runPatches(second.payload, second.located, { patches: [patch] });
+  assert.equal(result.applied, 1);
+  assert.equal(result.failed, 0);
+  const blanked = second.payload.subarray(
+    second.textStart + placed.rel,
+    second.textStart + placed.rel + placed.byteLength,
+  );
+  assert.ok(
+    blanked.equals(Buffer.alloc(placed.byteLength, 0x20)),
+    'the whole compact header record must be blanked',
+  );
+
+  // (c) 24-byte records on a relocatable image are refused, not misread
+  const wrong24 = new SyntheticAotImage({ address: 0, headerLayout: HEADER_RECORD_SIZE });
+  wrong24.addHeaderString('MUST_NOT_PARSE_AS_24', 'latin1');
+  const third = finalize(wrong24);
+  assert.equal(
+    buildAotRecords(third.payload, third.located.image).filter((record) => record.kind === 'header').length,
+    0,
+    'address === 0 must not enable 24-byte parsing',
+  );
+
+  // (d) 8-byte records on a fixed-address image are refused as well
+  const wrong8 = new SyntheticAotImage({ address: 0x10000000, headerLayout: COMPACT_HEADER_RECORD_SIZE });
+  wrong8.addHeaderString('MUST_NOT_PARSE_AS_8', 'latin1');
+  const fourth = finalize(wrong8);
+  assert.equal(
+    buildAotRecords(fourth.payload, fourth.located.image).filter((record) => record.kind === 'header').length,
+    0,
+    'address !== 0 must not enable compact parsing',
+  );
+
+  // (e) a mismatched section size disables header parsing entirely
+  const tampered = new SyntheticAotImage();
+  tampered.addHeaderString('VALID_24_BUT_SIZE_TAMPERED', 'latin1');
+  const tamperedBytes = tampered.build();
+  tamperedBytes.writeUInt32LE(
+    HEADER_RECORD_SIZE - 1,
+    SECTIONS_OFF + SECTION_STRING_HEADERS * SECTION_ENTRY_SIZE + 4,
+  );
+  const tamperedInfo = findAotImage(tamperedBytes);
+  assert.ok(tamperedInfo);
+  const tamperedLocated = locateAotStringTable(tamperedBytes, { payloadOffset: 0, ...tamperedInfo });
+  assert.equal(
+    buildAotRecords(tamperedBytes, tamperedLocated.image).filter((record) => record.kind === 'header').length,
+    0,
+    'a non-matching header section size must produce no header records',
+  );
+
+  // (f) a compact long-string entry (zero length byte) is skipped, not guessed
+  const longEntry = new SyntheticAotImage({ address: 0, headerLayout: COMPACT_HEADER_RECORD_SIZE });
+  longEntry.addHeaderString('LONG_ENTRY_LENGTH_NOT_INLINE', 'latin1');
+  const longBytes = longEntry.build();
+  longBytes.writeUInt32LE(0x00000100, STRING_HEADERS_OFF); // length byte 0
+  longBytes.writeUInt32LE(0x12000000, STRING_HEADERS_OFF + 4);
+  const longInfo = findAotImage(longBytes);
+  assert.ok(longInfo);
+  const longLocated = locateAotStringTable(longBytes, { payloadOffset: 0, ...longInfo });
+  assert.equal(
+    buildAotRecords(longBytes, longLocated.image).filter((record) => record.kind === 'header').length,
+    0,
+    'compact entries without an inline length must be skipped',
   );
 });
 
