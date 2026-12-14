@@ -31,9 +31,13 @@ const OFFSET_STRUCT_SIZE  = 32;
 const MODULE_RECORD_SIZE  = 52;
 const BUNAOT_MAGIC        = Buffer.from('BUNAOT01', 'ascii');
 const BUNAOT_MIN_HEADER   = 0xe0;
-const BUNAOT_TOTAL_SIZE_OFF = 0x20;
-const BUNAOT_STRTAB_OFF   = 0xd8;
-const BUNAOT_STRTAB_LEN   = 0xdc;
+const BUNAOT_TOTAL_SIZE_OFF = 0x20;   // u64 imageSize (multiple of 16384)
+const BUNAOT_FORMAT_OFF   = 0x48;     // u32 formatVersion (5 or 6)
+const BUNAOT_SECTIONS_OFF = 0x70;     // ImageSection directory
+const BUNAOT_SECTION_SIZE = 0x08;     // { u32 offset, u32 size } per entry
+const BUNAOT_TEXT_SECTION = 13;       // ImageSection enum order: Text
+const BUNAOT_IMAGE_ALIGN  = 16384;
+const BUNAOT_SECTION_COUNTS = { 5: 27, 6: 28 };
 
 // loader id → name (also retained for chunk and asset loading semantics)
 const LOADERS = {
@@ -296,16 +300,55 @@ function parseModules(payload, offsets) {
   return out;
 }
 
+// Parse the BUNAOT01 header at `aotOffset` inside `payload`. Layout (LE):
+//   0x00  magic 'BUNAOT01'
+//   0x20  u64 imageSize (multiple of 16384, bounds the whole image)
+//   0x48  u32 formatVersion (5 or 6)
+//   0x70  ImageSection sections[N], N=27 for v5 / 28 for v6,
+//         each { u32 offset, u32 size } relative to the image start
+// The section enum order is stable across formats; index 13 is Text, i.e. the
+// string table the patcher edits. Returns null on any malformed field.
+//
+// Self-contained on purpose: install.sh runs this script before
+// aot-patches.mjs exists, so importing the shared parser would fail there.
+function parseAotImageHeader(payload, aotOffset) {
+  if (aotOffset < 0 || aotOffset + BUNAOT_MIN_HEADER > payload.length) return null;
+  if (!payload.subarray(aotOffset, aotOffset + BUNAOT_MAGIC.length).equals(BUNAOT_MAGIC)) return null;
+
+  const imageSizeBig = payload.readBigUInt64LE(aotOffset + BUNAOT_TOTAL_SIZE_OFF);
+  if (imageSizeBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  const aotSize = Number(imageSizeBig);
+  if (aotSize < BUNAOT_MIN_HEADER || aotSize % BUNAOT_IMAGE_ALIGN !== 0) return null;
+  if (aotOffset + aotSize > payload.length) return null;
+
+  const formatVersion = payload.readUInt32LE(aotOffset + BUNAOT_FORMAT_OFF);
+  const sectionCount = BUNAOT_SECTION_COUNTS[formatVersion];
+  if (sectionCount === undefined) return null;
+
+  const sectionsEnd = BUNAOT_SECTIONS_OFF + sectionCount * BUNAOT_SECTION_SIZE;
+  if (sectionsEnd > aotSize) return null;
+
+  const sections = [];
+  for (let i = 0; i < sectionCount; i++) {
+    const entry = aotOffset + BUNAOT_SECTIONS_OFF + i * BUNAOT_SECTION_SIZE;
+    const offset = payload.readUInt32LE(entry);
+    const size = payload.readUInt32LE(entry + 4);
+    if (offset > aotSize || size > aotSize || offset + size > aotSize) return null;
+    sections.push({ offset, size });
+  }
+
+  const text = sections[BUNAOT_TEXT_SECTION];
+  if (!text || text.size === 0) return null;
+  return { aotSize, formatVersion, strTabOffset: text.offset, strTabLength: text.size };
+}
+
 function findAotImage(payload) {
   const searchLimit = Math.min(payload.length, 1024 * 1024);
   const aotOffset = payload.subarray(0, searchLimit).indexOf(BUNAOT_MAGIC);
-  if (aotOffset === -1 || aotOffset + BUNAOT_MIN_HEADER > payload.length) return null;
-  const aotSize = payload.readUInt32LE(aotOffset + BUNAOT_TOTAL_SIZE_OFF);
-  const strTabOffset = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_OFF);
-  const strTabLength = payload.readUInt32LE(aotOffset + BUNAOT_STRTAB_LEN);
-  if (aotSize < BUNAOT_MIN_HEADER || aotOffset + aotSize > payload.length) return null;
-  if (strTabLength === 0 || strTabOffset + strTabLength > aotSize) return null;
-  return { aotOffset, aotSize, strTabOffset, strTabLength };
+  if (aotOffset === -1) return null;
+  const info = parseAotImageHeader(payload, aotOffset);
+  if (!info) return null;
+  return { aotOffset, ...info };
 }
 
 function copyBinaryCow(src, dst) {
@@ -378,6 +421,7 @@ function main() {
       os: section.os,
       arch: section.arch,
       version,
+      formatVersion: aotInfo.formatVersion,
       binary: targetBinary,
       sourceBinary,
       sectionOffset: section.rawOffset,

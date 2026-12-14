@@ -210,6 +210,8 @@ Since `@anthropic-ai/claude-code` v2.1.113, the npm package no longer ships `cli
 6. The `claude` / `clawgod` launchers run the patched cli.js under the Bun runtime
 7. Loads `bun-ant-shim.cjs` before the patched cli.js, supplying the `Bun.ant.CellSegmenter` renderer API that Claude Code 2.1.271+ expects
 
+On Claude Code 2.1.339+ the native binaries ship a Bun AOT image (`BUNAOT01`) instead of an embedded `cli.js`. ClawGod patches that image in place: it parses the image header and string-record tables (StringHeaders, Strings/LongStrings, StringConstants), resolves each patch anchor to the record that owns it, and rewrites equal-length ranges inside the `Text` section. No relocation or preload is involved, and the clean native binary is kept as a hash-checked `claude.aot.orig` backup for reverts. Anchors marked optional are skipped when a release does not contain them; required anchors still abort the install unless `--tolerate-stale` is passed.
+
 A `.source-version` stamp in `~/.clawgod/` records which native version was patched. On every launch the wrapper compares it against the latest binary in `versions/`; if the user upgraded Claude Code via the official installer, ClawGod auto-re-patches on the next run.
 
 ## Update
