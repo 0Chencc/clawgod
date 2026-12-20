@@ -58,6 +58,9 @@ jobs:
       - name: Run AOT binary patch regression tests
         run: node src/shared/aot-patches.test.mjs
 
+      - name: Run Bun section extractor regression tests
+        run: node src/shared/extract-natives.test.mjs
+
       - name: Run patch semantic tests
         run: node src/shared/patch.test.mjs
 

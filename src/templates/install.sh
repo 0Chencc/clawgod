@@ -362,10 +362,10 @@ rm -rf "$CLAWGOD_DIR/vendor" "$CLAWGOD_DIR/bunfs" "$CLAWGOD_DIR/pathmap.json" \
 dim "Extracting cli.js + modules from $(echo "$NATIVE_BIN_LABEL") ..."
 node "$CLAWGOD_DIR/extract-natives.mjs" "$NATIVE_BIN" "$CLAWGOD_DIR" 2>&1 | while IFS= read -r line; do echo "  $line"; done
 if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-  err "Failed to extract from native binary"
+  warn "Failed to extract from native binary"
   exit 1
 fi
-[ -f "$CLAWGOD_DIR/cli.original.js" ] || [ -f "$CLAWGOD_DIR/aot-manifest.json" ] || { err "cli.js or aot-manifest.json missing after extraction"; exit 1; }
+[ -f "$CLAWGOD_DIR/cli.original.js" ] || [ -f "$CLAWGOD_DIR/aot-manifest.json" ] || { warn "cli.js or aot-manifest.json missing after extraction"; exit 1; }
 
 # ─── Post-process cli.js for Bun runtime ──────────────────────
 # 0. Strip leading @bun pragma comments so Bun recognises the CJS wrapper
@@ -381,8 +381,8 @@ cat > "$CLAWGOD_DIR/post-process.mjs" << 'POSTPROC_EOF'
 {{CLAWGOD:post-process.mjs}}
 POSTPROC_EOF
 node "$CLAWGOD_DIR/post-process.mjs" 2>&1 | while IFS= read -r line; do echo "  $line"; done
-if [ "${PIPESTATUS[0]}" -ne 0 ]; then err "Post-process failed"; exit 1; fi
-[ -f "$CLAWGOD_DIR/cli.original.cjs" ] || { err "Post-process failed"; exit 1; }
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then warn "Post-process failed"; exit 1; fi
+[ -f "$CLAWGOD_DIR/cli.original.cjs" ] || { warn "Post-process failed"; exit 1; }
 
 # Stamp the source version so the wrapper can detect drift on next launch
 echo "$NATIVE_BIN_LABEL" > "$CLAWGOD_DIR/.source-version"

@@ -457,8 +457,18 @@ foreach ($aotArtifact in @($aotManifestPath, (Join-Path $ClawDir "claude.aot.exe
 }
 
 Write-Dim "Extracting cli.js + napi modules from $NativeBinLabel ..."
-& node $extractorPath $NativeBin $ClawDir 2>&1 | ForEach-Object { Write-Host "  $_" }
-if (($LASTEXITCODE -ne 0) -or (-not (Test-Path $dstCli) -and -not (Test-Path $aotManifestPath))) {
+# Under Windows PowerShell 5.1, merging stderr via 2>&1 with
+# $ErrorActionPreference = 'Stop' throws a terminating NativeCommandError on
+# the first stderr line and swallows the rest of the node stack trace.
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & node $extractorPath $NativeBin $ClawDir 2>&1 | ForEach-Object { Write-Host "  $_" }
+    $extractExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEAP
+}
+if (($extractExit -ne 0) -or (-not (Test-Path $dstCli) -and -not (Test-Path $aotManifestPath))) {
     Write-Err "Failed to extract cli.js or AOT binary from native binary"
     Restore-Install
     exit 1
@@ -473,8 +483,15 @@ $postProc = Join-Path $ClawDir "post-process.mjs"
 @'
 {{CLAWGOD:post-process.mjs}}
 '@ | Set-Content $postProc -Encoding UTF8
-& node $postProc 2>&1 | ForEach-Object { Write-Host "  $_" }
-if (($LASTEXITCODE -ne 0) -or -not (Test-Path (Join-Path $ClawDir "cli.original.cjs"))) {
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & node $postProc 2>&1 | ForEach-Object { Write-Host "  $_" }
+    $postProcExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEAP
+}
+if (($postProcExit -ne 0) -or -not (Test-Path (Join-Path $ClawDir "cli.original.cjs"))) {
     Write-Err "Post-process failed"
     Restore-Install
     exit 1
