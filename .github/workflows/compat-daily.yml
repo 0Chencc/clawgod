@@ -6,7 +6,7 @@ name: Compat Daily
 
 on:
   schedule:
-    - cron: '17 7 * * *'   # ~07:17 UTC daily
+    - cron: '23 22 * * *'  # ~22:23 UTC daily (off-peak for macOS ARM64 runners, even with schedule delay)
   workflow_dispatch:
   push:
     branches: [main]
