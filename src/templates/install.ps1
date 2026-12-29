@@ -706,8 +706,9 @@ if (-not (Test-Path $leanOffFlag)) {
 {{CLAWGOD:lean-apply.cjs}}
 '@
     try {
-        node -e $leanApplyScript "$claudeSettings" "$leanIsMax" 2>$null
-        if ($leanIsMax) { Write-OK "Lean settings applied: max (~/.claude/settings.json)" }
+        $leanWarning = node -e $leanApplyScript "$claudeSettings" "$leanIsMax" 2>$null
+        if ($leanWarning) { Write-Warn $leanWarning }
+        elseif ($leanIsMax) { Write-OK "Lean settings applied: max (~/.claude/settings.json)" }
         else { Write-OK "Lean settings applied: on (~/.claude/settings.json)" }
     } catch {}
 } else {

@@ -174,51 +174,110 @@ if (_realExecPath !== process.execPath) {
 if (process.argv.includes('--lean-off') || process.argv.includes('--lean-on') || process.argv.includes('--lean-max')) {
   const _leanOff = join(clawgodDir, '.lean-disabled');
   const _leanMax = join(clawgodDir, '.lean-max');
+  const _leanManaged = join(clawgodDir, '.lean-managed.json');
   const _leanSettings = join(homedir(), '.claude', 'settings.json');
   const _baseDeny = ['DesignSync','NotebookEdit','PushNotification','RemoteTrigger','CronCreate','CronDelete','CronList'];
   const _maxDeny = ['EnterPlanMode','ExitPlanMode','SendMessage','ScheduleWakeup','AskUserQuestion','ReportFindings'];
   const _baseFlags = ['disableWorkflows','disableClaudeAiConnectors','disableArtifact'];
   const _maxFlags = ['disableBundledSkills','disableRemoteControl'];
-  const _allDeny = new Set([..._baseDeny, ..._maxDeny]);
+  const _allDeny = [..._baseDeny, ..._maxDeny];
   const _allFlags = [..._baseFlags, ..._maxFlags];
   const _unlink = function(p) { try { require('fs').unlinkSync(p); } catch {} };
+  const _readManaged = function() {
+    try {
+      const m = JSON.parse(readFileSync(_leanManaged, 'utf8'));
+      if (m && typeof m === 'object') {
+        return {
+          exists: true,
+          flags: Array.isArray(m.flags) ? m.flags.filter(function(k) { return typeof k === 'string'; }) : [],
+          deny: Array.isArray(m.deny) ? m.deny.filter(function(t) { return typeof t === 'string'; }) : [],
+        };
+      }
+    } catch {}
+    return { exists: false, flags: [], deny: [] };
+  };
+  const _parseSettings = function() {
+    let raw = null;
+    try { raw = readFileSync(_leanSettings, 'utf8'); } catch {}
+    if (raw === null) return { exists: false, settings: {} };
+    try {
+      const s = JSON.parse(raw);
+      if (!s || typeof s !== 'object' || Array.isArray(s)) return { invalid: true };
+      return { exists: true, settings: s };
+    } catch {
+      return { invalid: true };
+    }
+  };
   if (process.argv.includes('--lean-off')) {
     writeFileSync(_leanOff, '');
     _unlink(_leanMax);
-    try {
-      const _s = JSON.parse(readFileSync(_leanSettings, 'utf8'));
-      for (const _k of _allFlags) delete _s[_k];
-      if (Array.isArray(_s.permissions?.deny)) _s.permissions.deny = _s.permissions.deny.filter(function(t) { return !_allDeny.has(t); });
-      writeFileSync(_leanSettings, JSON.stringify(_s, null, 2) + '\n');
-    } catch {}
+    const parsed = _parseSettings();
+    if (parsed.invalid) {
+      process.stderr.write('[clawgod] Warning: ' + _leanSettings + ' is not valid JSON; settings were not changed.\n');
+    } else if (parsed.exists) {
+      const s = parsed.settings;
+      const managed = _readManaged();
+      const removeFlags = managed.exists ? managed.flags : _allFlags;
+      const removeDeny = managed.exists ? managed.deny : _allDeny;
+      for (const k of removeFlags) delete s[k];
+      if (Array.isArray(s.permissions?.deny)) s.permissions.deny = s.permissions.deny.filter(function(t) { return !removeDeny.includes(t); });
+      writeFileSync(_leanSettings, JSON.stringify(s, null, 2) + '\n');
+      _unlink(_leanManaged);
+    } else {
+      _unlink(_leanManaged);
+    }
     process.stderr.write('[clawgod] Lean mode disabled. All tools restored.\n');
   } else {
     const _isMax = process.argv.includes('--lean-max');
     _unlink(_leanOff);
     if (_isMax) writeFileSync(_leanMax, ''); else _unlink(_leanMax);
-    const _deny = _isMax ? [..._baseDeny, ..._maxDeny] : _baseDeny;
+    const _deny = _isMax ? _allDeny : _baseDeny;
     const _flags = _isMax ? _allFlags : _baseFlags;
-    try {
-      let _s = {};
-      try { _s = JSON.parse(readFileSync(_leanSettings, 'utf8')); } catch {}
-      let _ch = false;
-      for (const _k of _flags) { if (!(_k in _s)) { _s[_k] = true; _ch = true; } }
-      // If downgrading from max to on, remove max-only keys
-      if (!_isMax) { for (const _k of _maxFlags) { if (_k in _s) { delete _s[_k]; _ch = true; } } }
-      if (!_s.permissions) _s.permissions = {};
-      if (!Array.isArray(_s.permissions.deny)) _s.permissions.deny = [];
-      const _ex = new Set(_s.permissions.deny);
-      for (const _t of _deny) { if (!_ex.has(_t)) { _s.permissions.deny.push(_t); _ch = true; } }
-      // If downgrading from max to on, remove max-only deny entries
-      if (!_isMax) {
-        const _maxSet = new Set(_maxDeny);
-        const _before = _s.permissions.deny.length;
-        _s.permissions.deny = _s.permissions.deny.filter(function(t) { return !_maxSet.has(t); });
-        if (_s.permissions.deny.length !== _before) _ch = true;
+    const parsed = _parseSettings();
+    if (parsed.invalid) {
+      process.stderr.write('[clawgod] Warning: ' + _leanSettings + ' is not valid JSON; Lean settings were not changed.\n');
+      process.stderr.write('[clawgod] Lean mode: ' + (_isMax ? 'max' : 'on') + '. Settings unchanged.\n');
+    } else {
+      const s = parsed.settings;
+      let managed = _readManaged();
+      const currentDeny = Array.isArray(s.permissions?.deny) ? s.permissions.deny : [];
+      const legacyLean = _baseFlags.some(function(k) { return s[k] === true; }) || currentDeny.some(function(t) { return _baseDeny.includes(t); }) || (s.disableRemoteControl === true && !currentDeny.some(function(t) { return _maxDeny.includes(t); }));
+      if (!managed.exists && legacyLean) {
+        managed = {
+          exists: true,
+          flags: _allFlags.filter(function(k) { return s[k] === true; }),
+          deny: _allDeny.filter(function(t) { return currentDeny.includes(t); }),
+        };
       }
-      if (_ch) writeFileSync(_leanSettings, JSON.stringify(_s, null, 2) + '\n');
-    } catch {}
-    process.stderr.write('[clawgod] Lean mode: ' + (_isMax ? 'max' : 'on') + '. Settings updated.\n');
+      let _ch = !_readManaged().exists && legacyLean;
+      if (!_isMax) {
+        const removeFlags = new Set(_maxFlags.filter(function(k) { return managed.flags.includes(k); }));
+        for (const _k of removeFlags) {
+          if (_k in s) { delete s[_k]; _ch = true; }
+          managed.flags = managed.flags.filter(function(x) { return x !== _k; });
+        }
+        if (Array.isArray(s.permissions?.deny)) {
+          const removeDeny = new Set(_maxDeny.filter(function(t) { return managed.deny.includes(t); }));
+          const before = s.permissions.deny.length;
+          s.permissions.deny = s.permissions.deny.filter(function(t) { return !removeDeny.has(t); });
+          if (s.permissions.deny.length !== before) _ch = true;
+          managed.deny = managed.deny.filter(function(t) { return !removeDeny.has(t); });
+        }
+      }
+      for (const _k of _flags) { if (!(_k in s)) { s[_k] = true; managed.flags.push(_k); _ch = true; } }
+      if (!s.permissions) s.permissions = {};
+      if (!Array.isArray(s.permissions.deny)) s.permissions.deny = [];
+      const _ex = new Set(s.permissions.deny);
+      for (const _t of _deny) { if (!_ex.has(_t)) { s.permissions.deny.push(_t); _ex.add(_t); managed.deny.push(_t); _ch = true; } }
+      managed.flags = [...new Set(managed.flags)];
+      managed.deny = [...new Set(managed.deny)];
+      if (_ch) {
+        mkdirSync(clawgodDir, { recursive: true });
+        writeFileSync(_leanSettings, JSON.stringify(s, null, 2) + '\n');
+        writeFileSync(_leanManaged, JSON.stringify({ flags: managed.flags, deny: managed.deny }, null, 2) + '\n');
+      }
+      process.stderr.write('[clawgod] Lean mode: ' + (_isMax ? 'max' : 'on') + '. Settings updated.\n');
+    }
   }
   process.exit(0);
 }
