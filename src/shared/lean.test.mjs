@@ -72,12 +72,17 @@ try {
     // PowerShell interpolates its Boolean as "True", not "true".
     ['Windows', read('../windows/lean-apply.cjs'), read('../windows/lean-remove.cjs'), 'True'],
   ]) {
-    const run = (code, arg) => runInNewContext(code, { require, process: { argv: ['node', settings, arg] } });
+    const run = (code, arg, warnings) => runInNewContext(code, {
+      require,
+      process: { argv: ['node', settings, arg] },
+      console: { log: message => { if (warnings) warnings.push(message); } },
+    });
     reset();
     run(apply, 'false');
     checkMode('on');
-    // Upgrade an existing default installation from before #186.
+    // Upgrade an existing default installation from before #186 (before managed state).
     saveSettings({ ...loadSettings(), disableRemoteControl: true });
+    fs.rmSync(join(dir, '.lean-managed.json'), { force: true });
     run(apply, 'false');
     checkMode('on');
     run(apply, maxArg);
@@ -89,6 +94,50 @@ try {
     run(apply, maxArg);
     run(remove);
     checkMode('off');
+
+    // First install must keep user-owned deny entries and disableRemoteControl.
+    reset();
+    saveSettings({
+      ...originalSettings,
+      disableRemoteControl: true,
+      permissions: {
+        ...originalSettings.permissions,
+        deny: [...originalSettings.permissions.deny, 'ExitPlanMode', 'AskUserQuestion'],
+      },
+    });
+    run(apply, 'false');
+    let custom = loadSettings();
+    assert.equal(custom.disableRemoteControl, true);
+    assert.ok(custom.permissions.deny.includes('ExitPlanMode'));
+    assert.ok(custom.permissions.deny.includes('AskUserQuestion'));
+    assert.ok(custom.permissions.deny.includes('DesignSync'));
+    run(apply, maxArg);
+    assert.ok(loadSettings().permissions.deny.includes('EnterPlanMode'));
+    run(apply, 'false');
+    custom = loadSettings();
+    assert.equal(custom.disableRemoteControl, true);
+    assert.ok(custom.permissions.deny.includes('ExitPlanMode'));
+    assert.ok(custom.permissions.deny.includes('AskUserQuestion'));
+    assert.ok(!custom.permissions.deny.includes('EnterPlanMode'));
+    assert.ok(custom.permissions.deny.includes('DesignSync'));
+    run(remove);
+    custom = loadSettings();
+    assert.equal(custom.disableRemoteControl, true);
+    assert.ok(custom.permissions.deny.includes('ExitPlanMode'));
+    assert.ok(custom.permissions.deny.includes('AskUserQuestion'));
+    assert.ok(!custom.permissions.deny.includes('DesignSync'));
+
+    // Malformed settings must be left untouched and reported.
+    reset();
+    const malformed = '{\n  "model": "opus",\n  "permissions": {"allow": ["Read"], "deny": ["Bash(custom)"]},\n}\n';
+    fs.writeFileSync(settings, malformed);
+    const warnings = [];
+    run(apply, 'false', warnings);
+    assert.equal(fs.readFileSync(settings, 'utf8'), malformed);
+    assert.equal(fs.existsSync(join(dir, '.lean-managed.json')), false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /not valid JSON/);
+
     console.log(`[lean.test] ${platform} install, legacy migration, max/on/off transitions ok`);
   }
 
